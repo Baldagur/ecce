@@ -4,7 +4,8 @@ Open a PSD, then **remove layers**, **crop**, and **convert CMYK → sRGB**. Sav
 **layered PSD** and/or a **flattened PNG/TIFF with alpha**. It's built for Rocky Linux and works
 without internet access.
 
-It also opens **Illustrator (.ai) and PDF files**: they're rendered to pixels with a
+It also opens **camera raw / DNG** files (developed to linear EXR and/or PNG/TIFF) and
+**Illustrator (.ai) and PDF files**: they're rendered to pixels with a
 transparent background, and each artboard can be exported as its own PNG/TIFF with alpha.
 
 ## Use
@@ -113,6 +114,33 @@ PSDPrep/PSDPrep file.psd        # GUI with a file open (drag & drop works too)
   * Colour is converted to RGB by the PDF engine (PDFium, the one in Chrome). Artwork with an
     embedded profile converts accurately; plain untagged CMYK uses a simple conversion.
 
+### Camera raw and DNG files
+
+* Opens DNG and most camera raw formats through LibRaw (bundled): `.dng .nef .cr2 .cr3 .arw .raf
+  .orf .rw2 .pef .srw .iiq .3fr…`. A **Develop** window asks for:
+  * **White balance**: As shot / Auto / Daylight;
+  * **Exposure** in stops (−8…+8), applied in linear light;
+  * **Highlights**: Clip (safe) / Blend / Reconstruct. Blend and Reconstruct keep up to 2 stops
+    of rebuilt highlights above white in the EXR;
+  * **Demosaic**: Fast (bilinear) / High quality (AHD) / Best (DHT).
+
+  **Change render settings…** in the toolbar develops it again with new settings.
+* The raw is decoded **scene-linear**: camera colour matrix → linear Rec.709 primaries, nothing
+  clipped. The preview and PNG/TIFF use an sRGB display version (or Rec.709 via *Convert to*).
+* **Format → EXR / EXR + PNG / EXR + TIFF** writes OpenEXR (ZIP-compressed, 16-bit half by
+  default or 32-bit float), in **ACEScg** or **linear Rec.709**. The primaries are written in
+  the file's chromaticities, and the name gets `_ACEScg` / `_lin709`. EXR works for PSD,
+  Illustrator and PDF sources too: they're decoded from their display colour space back to
+  linear, with alpha premultiplied as EXR expects.
+* Crop and the auto-naming work as usual. PSD saving is off for raws.
+* Limits:
+  * colours are LibRaw's neutral camera-matrix rendering, not Adobe's camera profiles or looks,
+    so a raw won't look exactly like Lightroom;
+  * floating-point HDR DNGs (Lightroom HDR merges, some phone files) keep their full dynamic
+    range, but LibRaw scales them so the brightest pixel is 1.0. Use Exposure to set the level;
+  * very new formats (e.g. JPEG XL-compressed DNG) depend on the bundled LibRaw version
+    (shown in the Original panel).
+
 ### "Image from" (flattened output)
 
 * **Auto** (default): if no layers were removed or hidden, the tool uses Photoshop's own saved
@@ -139,12 +167,15 @@ PSDPrep in.psd --to rec709 --auto flat --folder /jobs/out --name "Client Logo"
                                                # -> /jobs/out/Client_Logo_v1_Rec709.png
 PSDPrep in.psd --check --to rec709             # print the ΔE2000 conversion report
 PSDPrep in.psd --nuke --auto psd               # layered PSD baked for Nuke's Breakout Layers
+PSDPrep plate.dng --exposure 0.5 --highlights reconstruct --auto flat --format exr+png
+                                               # -> plate_cleanup_v1_ACEScg.exr + _sRGB/_RGB.png
+PSDPrep shot.nef --wb daylight --out-exr shot.exr --exr-space lin709 --exr-float
 PSDPrep in.psd --auto flat --artboards         # -> in_cleanup_v1_01_<name>_sRGB.png, _02_…
 PSDPrep logo.ai --long-side 4000 --auto flat --artboards   # Illustrator: one PNG per artboard
 PSDPrep logo.ai --dpi 300 --out-flat logo.tif            # all artboards laid out in one image
 ```
 
-## Limits (v0.8)
+## Limits (v0.9)
 
 * Supports 8 and 16-bit Grayscale/RGB/CMYK/Lab PSD and PSB. 32-bit, indexed, duotone and
   bitmap files aren't supported yet.
@@ -202,12 +233,13 @@ From source (Python 3.11+ with the pinned libraries in `requirements.txt`; Rocky
 ```
 psdprep/psdfile.py   PSD/PSB reader + writer (numpy only; Pillow speeds up RLE decode)
 psdprep/ops.py       layer tree, remove, crop, ICC conversion, compositor
-psdprep/imgio.py     PNG / TIFF writers (8/16-bit, alpha, ICC)
+psdprep/imgio.py     PNG / TIFF / OpenEXR writers
 psdprep/pipeline.py  settings -> outputs
 psdprep/gui.py       PySide6 UI (falls back to PySide2)
 psdprep/cli.py       command line / entry point
 psdprep/artboards.py artboard detection / ordering
 psdprep/vector.py    Illustrator/PDF rendering (pypdfium2)
+psdprep/rawimg.py    camera raw / DNG develop (rawpy / LibRaw)
 psdprep/colorspaces.py sRGB / Rec.709 targets, ICC profiles, ΔE2000
 psdprep/check.py     conversion check and pixel probe
 psdprep/naming.py    auto names, versions, original-file guard
