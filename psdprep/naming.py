@@ -82,7 +82,9 @@ def guard(source: str, outputs: list):
             raise ProtectedFileError(f"Refusing to overwrite the original file: {p}")
 
 
-OPEN_EXTS = (".psd", ".psb", ".ai", ".pdf")
+from .rawimg import RAW_EXTS  # noqa: E402
+
+OPEN_EXTS = (".psd", ".psb", ".ai", ".pdf") + RAW_EXTS
 
 
 def clean_pasted_path(text: str) -> str:
@@ -111,7 +113,7 @@ def check_open_path(path: str) -> str:
     if os.path.isdir(path):
         return f"That's a folder: {path}"
     if not path.lower().endswith(OPEN_EXTS):
-        return "Only .psd, .psb, .ai and .pdf files can be opened."
+        return "Only PSD/PSB, Illustrator, PDF and camera raw/DNG files can be opened."
     if not os.access(path, os.R_OK):
         return f"No permission to read {path}"
     return ""

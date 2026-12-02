@@ -5,3 +5,4 @@ Pillow==13.0.0
 PySide6-Essentials==6.9.3
 shiboken6==6.9.3
 pypdfium2==5.15.2
+rawpy==0.28.0

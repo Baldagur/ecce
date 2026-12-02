@@ -13,8 +13,13 @@ from .pipeline import Settings, export_artboards, process
 from .psdfile import MODE_NAMES, read_psd
 
 
+def _open_exts():
+    from .naming import OPEN_EXTS
+    return OPEN_EXTS
+
+
 def _wants_gui(argv):
-    return not argv or (len(argv) == 1 and argv[0].lower().endswith((".psd", ".psb", ".ai", ".pdf")))
+    return not argv or (len(argv) == 1 and argv[0].lower().endswith(_open_exts()))
 
 
 def main(argv=None):
@@ -59,7 +64,8 @@ def main(argv=None):
     ap.add_argument("--auto", choices=["psd", "flat", "both"],
                     help="save next to the original as <name>_<suffix>_v<N> (never overwrites)")
     ap.add_argument("--suffix", default="cleanup", help="name suffix for --auto (default: cleanup)")
-    ap.add_argument("--format", default="png", choices=["png", "tif"], help="flattened format for --auto")
+    ap.add_argument("--format", default="png", choices=["png", "tif", "exr", "exr+png", "exr+tif"],
+                    help="flattened format(s) for --auto")
     ap.add_argument("--artboards", action="store_true",
                     help="with --auto: export each artboard on its own, numbered in reading order")
     ap.add_argument("--layer-order", action="store_true", help="number artboards in layers-panel order")
@@ -67,20 +73,34 @@ def main(argv=None):
     ap.add_argument("--long-side", type=int, help="Illustrator/PDF input: longest side in pixels")
     ap.add_argument("--nuke", action="store_true",
                     help="layered PSD baked for Nuke's Breakout Layers (no groups/hidden/clipping/masks)")
+    ap.add_argument("--wb", default="as_shot", choices=["as_shot", "auto", "daylight"],
+                    help="camera raw: white balance")
+    ap.add_argument("--exposure", type=float, default=0.0, help="camera raw: exposure in stops")
+    ap.add_argument("--highlights", default="clip", choices=["clip", "blend", "reconstruct"])
+    ap.add_argument("--demosaic", default="quality", choices=["fast", "quality", "best"])
+    ap.add_argument("--out-exr", help="linear OpenEXR to write")
+    ap.add_argument("--exr-space", default="acescg", choices=["acescg", "lin709"])
+    ap.add_argument("--exr-float", action="store_true", help="32-bit float EXR (default half)")
     ap.add_argument("--overwrite", action="store_true",
                     help="allow replacing existing --out-psd/--out-flat files (never the input)")
     ap.add_argument("--version", action="version", version=__version__)
     a = ap.parse_args(argv)
 
     from .vector import is_vector, load_vector, VectorError
-    if is_vector(a.psd):
+    from .rawimg import RawError, RawSettings, is_raw, load_raw
+    if is_raw(a.psd):
+        try:
+            doc = load_raw(a.psd, RawSettings(a.wb, a.exposure, a.highlights, a.demosaic))
+        except RawError as e:
+            ap.error(str(e))
+    elif is_vector(a.psd):
         try:
             doc = load_vector(a.psd, a.dpi if not a.long_side else None, a.long_side)
         except VectorError as e:
             ap.error(str(e))
     else:
         doc = read_psd(a.psd)
-    if a.list or not (a.out_psd or a.out_flat or a.auto or a.check):
+    if a.list or not (a.out_psd or a.out_flat or a.out_exr or a.auto or a.check):
         print(f"{a.psd}: {doc.width}x{doc.height} {MODE_NAMES.get(doc.mode)} {doc.depth}-bit, "
               f"profile: {ops.profile_info(doc.icc_profile)[1] if doc.icc_profile else 'none'}")
         for node, depth in ops.walk(ops.build_tree(doc.layers)):
@@ -111,6 +131,9 @@ def main(argv=None):
             ap.error(f"--crop {a.crop} is outside the {doc.width}x{doc.height} image")
         s.crop = (x, y, w, h)
     s.overwrite = a.overwrite
+    s.out_exr = a.out_exr
+    s.exr_space = a.exr_space
+    s.exr_half = not a.exr_float
     s.nuke_psd = a.nuke
     s.target = a.to if a.to != "none" else "srgb"
     if s.cmyk_profile is None:
@@ -127,7 +150,8 @@ def main(argv=None):
     for p in (a.out_psd, a.out_flat):
         if p and naming.is_same_file(p, a.psd):
             ap.error("refusing to overwrite the input file")
-    ext = "." + a.format
+    ext = {"png": ".png", "tif": ".tif", "exr": None, "exr+png": ".png", "exr+tif": ".tif"}[a.format]
+    want_exr_auto = a.format.startswith("exr")
     if a.auto:
         from .pipeline import colour_tag
         if a.folder:
@@ -138,16 +162,18 @@ def main(argv=None):
             stem = naming.auto_stem(a.psd, a.suffix)
         tag, tag_flat = colour_tag(doc, s), colour_tag(doc, s, flat=True)
         want_psd, want_flat = a.auto in ("psd", "both"), a.auto in ("flat", "both")
+        from .pipeline import exr_tag
         if a.artboards:
             boards = find_artboards(doc)
             if not boards:
                 ap.error("this file has no artboards")
             boards = boards if a.layer_order else sort_by_position(boards)
             export_artboards(doc, s, boards, stem, want_psd, ext if want_flat else None,
-                             tag=tag, tag_flat=tag_flat)
+                             tag=tag, tag_flat=tag_flat, exr=want_flat and want_exr_auto)
             return 0
         s.out_psd = naming.with_tag(stem, tag) + ".psd" if want_psd else None
-        s.out_flat = naming.with_tag(stem, tag_flat) + ext if want_flat else None
+        s.out_flat = naming.with_tag(stem, tag_flat) + ext if (want_flat and ext) else None
+        s.out_exr = naming.with_tag(stem, exr_tag(s)) + ".exr" if (want_flat and want_exr_auto) else None
     try:
         process(doc, s)
     except FileExistsError as e:

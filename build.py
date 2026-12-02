@@ -50,6 +50,8 @@ args = [
     "--hidden-import", "psdprep.colorspaces",
     "--collect-all", "pypdfium2",
     "--collect-all", "pypdfium2_raw",
+    "--collect-all", "rawpy",
+    "--hidden-import", "psdprep.rawimg",
     "--hidden-import", "psdprep._build_stamp",
     "--hidden-import", "PIL.ImageCms",
     *sum((["--exclude-module", m] for m in (

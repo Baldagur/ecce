@@ -122,6 +122,8 @@ def crop(doc: PSD, x: int, y: int, w: int, h: int, delete_pixels: bool = True) -
             _crop_mask(L.mask, x, y, w, h, delete_pixels)
     if doc.merged is not None:
         doc.merged = np.ascontiguousarray(doc.merged[:, y:y + h, x:x + w])
+    if doc.hdr is not None:
+        doc.hdr = np.ascontiguousarray(doc.hdr[y:y + h, x:x + w])
     doc.width, doc.height = w, h
     return doc
 

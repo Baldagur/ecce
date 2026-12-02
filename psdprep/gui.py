@@ -77,6 +77,61 @@ def _load_vector(path, dpi, long_side, log=None, progress=None):
     return load_vector(path, dpi, long_side, progress)
 
 
+def _load_raw(path, settings_dict, log=None, progress=None):
+    from .rawimg import RawSettings, load_raw
+    return load_raw(path, RawSettings(**settings_dict), log)
+
+
+class RawDialog(QtWidgets.QDialog):
+    """Asked when opening a camera raw / DNG."""
+
+    def __init__(self, parent, path, settings):
+        super().__init__(parent)
+        from . import rawimg
+        self.setWindowTitle("Develop camera raw")
+        v = QtWidgets.QVBoxLayout(self)
+        v.addWidget(QtWidgets.QLabel(f"<b>{os.path.basename(path)}</b>"))
+        f = QtWidgets.QFormLayout()
+        self.cmb = {}
+        for key, label, options, default in (
+                ("white_balance", "White balance", rawimg.WHITE_BALANCE, "as_shot"),
+                ("highlights", "Highlights", rawimg.HIGHLIGHTS, "clip"),
+                ("demosaic", "Demosaic", rawimg.DEMOSAIC, "quality")):
+            c = QtWidgets.QComboBox()
+            for k, name in options.items():
+                c.addItem(name, k)
+            c.setCurrentIndex(max(0, c.findData(settings.value(f"raw_{key}", default))))
+            f.addRow(label, c)
+            self.cmb[key] = c
+        self.spn_ev = QtWidgets.QDoubleSpinBox()
+        self.spn_ev.setRange(-8.0, 8.0)
+        self.spn_ev.setSingleStep(0.1)
+        self.spn_ev.setDecimals(1)
+        self.spn_ev.setSuffix(" EV")
+        self.spn_ev.setValue(float(settings.value("raw_exposure", 0.0)))
+        f.insertRow(1, "Exposure", self.spn_ev)
+        v.addLayout(f)
+        tip = QtWidgets.QLabel("Exposure is applied in linear light, so EXR keeps everything above "
+                               "white. 'Reconstruct' rebuilds clipped highlights; 'Clip' is safest.")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color: #999;")
+        v.addWidget(tip)
+        bb = QtWidgets.QDialogButtonBox(E(QtWidgets.QDialogButtonBox, "StandardButton", "Ok")
+                                        | E(QtWidgets.QDialogButtonBox, "StandardButton", "Cancel"))
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+
+    def values(self) -> dict:
+        d = {k: c.currentData() for k, c in self.cmb.items()}
+        d["exposure"] = round(self.spn_ev.value(), 2)
+        return d
+
+    def remember(self, settings):
+        for k, val in self.values().items():
+            settings.setValue(f"raw_{k}", val)
+
+
 class ResolutionDialog(QtWidgets.QDialog):
     """Asked when opening an Illustrator/PDF file: vector art has no pixel
     size, so pick one."""
@@ -389,7 +444,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_flat = tb.addAction("Export flattened", lambda: self.export(psd=False, flat=True))
         self.act_both = tb.addAction("Save both", lambda: self.export(psd=True, flat=True))
         tb.addSeparator()
-        self.act_rerender = tb.addAction("Change resolution…", self._rerender)
+        self.act_rerender = tb.addAction("Change render settings…", self._rerender)
         self.act_rerender.setVisible(False)
         tb.addAction("Fit view", lambda: self.view.fit())
 
@@ -557,9 +612,27 @@ class MainWindow(QtWidgets.QMainWindow):
         g = QtWidgets.QGroupBox("Flattened export")
         f = QtWidgets.QFormLayout(g)
         self.cmb_fmt = QtWidgets.QComboBox()
-        self.cmb_fmt.addItems(["PNG", "TIFF"])
+        self.cmb_fmt.addItems(["PNG", "TIFF", "EXR", "EXR + PNG", "EXR + TIFF"])
         self.cmb_fmt.setCurrentText(self.settings.value("fmt", "PNG"))
         f.addRow("Format", self.cmb_fmt)
+        from .rawimg import EXR_SPACES
+        self.cmb_exr = QtWidgets.QComboBox()
+        for k, (label, _tag) in EXR_SPACES.items():
+            self.cmb_exr.addItem(label, k)
+        self.cmb_exr.setCurrentIndex(max(0, self.cmb_exr.findData(self.settings.value("exr_space", "acescg"))))
+        self.cmb_exr.setToolTip("EXR is scene-linear. Camera raws keep everything above white; other "
+                                "files are decoded from their display colour space to linear.")
+        f.addRow("EXR colour", self.cmb_exr)
+        self.chk_exr32 = QtWidgets.QCheckBox("32-bit float (default: 16-bit half)")
+        self.chk_exr32.setChecked(self.settings.value("exr32", "false") in (True, "true"))
+        f.addRow(self.chk_exr32)
+
+        def _exr_vis(*_):
+            on = "EXR" in self.cmb_fmt.currentText()
+            self.cmb_exr.setEnabled(on)
+            self.chk_exr32.setEnabled(on)
+        self.cmb_fmt.currentIndexChanged.connect(_exr_vis)
+        _exr_vis()
         self.cmb_depth = QtWidgets.QComboBox()
         self.cmb_depth.addItems(["Same as PSD", "8-bit", "16-bit"])
         f.addRow("Bit depth", self.cmb_depth)
@@ -662,7 +735,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cmb_source.currentIndexChanged.connect(self.schedule_preview)
 
     def _set_enabled(self, on):
-        vector = self.doc is not None and self.doc.source_kind == "vector"
+        vector = self.doc is not None and self.doc.source_kind in ("vector", "raw")
         self.act_flat.setEnabled(on)
         # Illustrator/PDF sources export flattened PNG/TIFF only
         self.act_psd.setEnabled(on and not vector)
@@ -680,7 +753,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def open_dialog(self):
         p, _ = QtWidgets.QFileDialog.getOpenFileName(
             self, "Open file", self.settings.value("last_dir", ""),
-            "Photoshop / Illustrator / PDF (*.psd *.psb *.ai *.pdf);;All files (*)")
+            "Photoshop / Illustrator / PDF / camera raw (*.psd *.psb *.ai *.pdf "
+            + " ".join("*" + e for e in naming.RAW_EXTS) + ");;All files (*)")
         if p:
             self.open(p)
 
@@ -727,14 +801,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.txt_path.setText(p)
                 self.open(p)
                 return
-            self.statusBar().showMessage("The clipboard doesn't hold a .psd/.psb/.ai/.pdf path", 5000)
+            self.statusBar().showMessage("The clipboard doesn't hold a path to a file PSD Prep opens", 5000)
             return
         super().keyPressEvent(ev)
 
     def dropEvent(self, ev):
         for u in ev.mimeData().urls():
             p = u.toLocalFile()
-            if p.lower().endswith((".psd", ".psb", ".ai", ".pdf")):
+            if p.lower().endswith(naming.OPEN_EXTS):
                 self.open(p)
                 break
 
@@ -742,6 +816,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings.setValue("last_dir", os.path.dirname(path))
         self.txt_path.setText(path)
         from .vector import is_vector, page_infos, VectorError
+        from .rawimg import is_raw
+        if is_raw(path):
+            dlg = RawDialog(self, path, self.settings)
+            ok = dlg.exec() if hasattr(dlg, "exec") else dlg.exec_()
+            if not ok:
+                return
+            dlg.remember(self.settings)
+            self._open_raw(path, dlg.values())
+            return
         if is_vector(path):
             try:
                 pages = page_infos(path)
@@ -763,8 +846,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.log(f"Rendering {path} at {how}")
         self._run(_load_vector, path, dpi, long_side, on_done=lambda doc: self._loaded(path, doc))
 
+    def _open_raw(self, path, values: dict):
+        from .rawimg import RawSettings
+        self.log(f"Developing {path} ({RawSettings(**values).describe()})")
+        self._run(_load_raw, path, values, on_done=lambda doc: self._loaded(path, doc))
+
     def _rerender(self):
-        if self.path and self.doc is not None and self.doc.source_kind == "vector":
+        if self.path and self.doc is not None and self.doc.source_kind in ("vector", "raw"):
             self.open(self.path)
 
     def _loaded(self, path, doc):
@@ -866,6 +954,23 @@ class MainWindow(QtWidgets.QMainWindow):
         d = self.doc
         if d.source_kind == "vector":
             self._update_vector_info()
+            return
+        if d.source_kind == "raw":
+            from .rawimg import RawSettings
+            o, info = self.orig, d.raw_info
+            o["file"].setText(os.path.basename(self.path))
+            o["file"].setToolTip(self.path)
+            o["size"].setText(f"{d.width} × {d.height} px")
+            o["mode"].setText(f"<b>Camera raw</b> ({info.get('colors', '?')}) — linear, "
+                              f"developed to Rec.709 primaries")
+            o["depth"].setText("float (EXR) / 16-bit (display)")
+            o["profile"].setText("camera colour matrix (LibRaw " + info.get("libraw", "?") + ")")
+            o["space"].setText("scene-linear; preview and PNG/TIFF in sRGB")
+            o["res"].setText(RawSettings(**d.raw_settings).describe())
+            wb = info.get("as_shot_wb") or []
+            o["layers"].setText("as-shot WB multipliers " + ", ".join(f"{v:g}" for v in wb) if wb else "—")
+            o["boards"].setText("—")
+            self.info.setVisible(False)
             return
         prof = d.icc_profile
         pdesc = ops.profile_info(prof)[1] if prof else "none"
@@ -1113,7 +1218,8 @@ class MainWindow(QtWidgets.QMainWindow):
             intent="Relative Colorimetric", bpc=True,
             flatten_source=["auto", "layers", "composite"][self.cmb_source.currentIndex()],
             flat_depth=depth, flat_alpha=self.chk_alpha.isChecked(),
-            nuke_psd=self.chk_nuke.isChecked())
+            nuke_psd=self.chk_nuke.isChecked(),
+            exr_space=self.cmb_exr.currentData() or "acescg", exr_half=not self.chk_exr32.isChecked())
 
     def _colour_changed(self, *a):
         self.rgb_cache = {}
@@ -1279,16 +1385,18 @@ class MainWindow(QtWidgets.QMainWindow):
         s = self._settings()
         s.source_path = self.path
         fmt = self.cmb_fmt.currentText()
-        ext = ".png" if fmt == "PNG" else ".tif"
+        ext, want_exr = self._formats()
         self._remember_save_options()
         tag, tag_flat = colour_tag(self.doc, s), colour_tag(self.doc, s, flat=True)
+        from .pipeline import exr_tag
         if not self.rad_ask.isChecked():
             stem = self._versioned_stem()
             if stem is None:
                 return
             s.out_psd = naming.with_tag(stem, tag) + ".psd" if psd else None
-            s.out_flat = naming.with_tag(stem, tag_flat) + ext if flat else None
-            for p in (s.out_psd, s.out_flat):
+            s.out_flat = naming.with_tag(stem, tag_flat) + ext if (flat and ext) else None
+            s.out_exr = naming.with_tag(stem, exr_tag(s)) + ".exr" if (flat and want_exr) else None
+            for p in (s.out_psd, s.out_flat, s.out_exr):
                 if p and os.path.exists(p):          # can't happen, but never overwrite
                     QtWidgets.QMessageBox.warning(self, "PSD Prep", f"{p} already exists.")
                     return
@@ -1315,10 +1423,21 @@ class MainWindow(QtWidgets.QMainWindow):
             plain = os.path.splitext(p)[0]
             if plain.endswith("_" + tag):
                 plain = plain[:-len(tag) - 1]
-        if flat:
+        if flat and want_exr:
+            p, _ = QtWidgets.QFileDialog.getSaveFileName(
+                self, "Export EXR", naming.with_tag(plain, exr_tag(s)) + ".exr", "OpenEXR (*.exr)")
+            if not p:
+                return
+            chosen = p
+            if not p.lower().endswith(".exr"):
+                p += ".exr"
+            if naming.is_same_file(p, self.path) or not self._ok_to_replace(p, chosen):
+                return
+            s.out_exr = p
+        if flat and ext:
             p, _ = QtWidgets.QFileDialog.getSaveFileName(
                 self, "Export flattened image", naming.with_tag(plain, tag_flat) + ext,
-                "PNG (*.png);;TIFF (*.tif *.tiff)" if fmt == "PNG" else "TIFF (*.tif *.tiff);;PNG (*.png)")
+                "PNG (*.png);;TIFF (*.tif *.tiff)" if ext == ".png" else "TIFF (*.tif *.tiff);;PNG (*.png)")
             if not p:
                 return
             chosen = p
@@ -1331,7 +1450,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
             s.out_flat = p
             self.settings.setValue("fmt", fmt)
-        self.settings.setValue("out_dir", os.path.dirname(s.out_psd or s.out_flat))
+        self.settings.setValue("out_dir", os.path.dirname(s.out_psd or s.out_flat or s.out_exr))
         s.overwrite = True          # every existing target was confirmed above
         self._run(process, self.doc, s, on_done=self._exported)
 
@@ -1353,12 +1472,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.log(msg)
         self._update_next_name()
 
+    def _formats(self):
+        """-> (display extension or None, exr wanted?) from the Format menu."""
+        f = self.cmb_fmt.currentText()
+        disp = ".png" if "PNG" in f else ".tif" if "TIFF" in f else None
+        return disp, "EXR" in f
+
     def _remember_save_options(self):
         mode = "auto" if self.rad_auto.isChecked() else "custom" if self.rad_custom.isChecked() else "ask"
         self.settings.setValue("save_mode", mode)
         self.settings.setValue("suffix", self.txt_suffix.text())
         self.settings.setValue("custom_folder", self.txt_folder.text())
         self.settings.setValue("fmt", self.cmb_fmt.currentText())
+        self.settings.setValue("exr_space", self.cmb_exr.currentData())
+        self.settings.setValue("exr32", "true" if self.chk_exr32.isChecked() else "false")
 
     def _browse_folder(self):
         start = self.txt_folder.text() or (os.path.dirname(self.path) if self.path else "")
@@ -1396,9 +1523,17 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         st = self._settings()
         tp, tf = colour_tag(self.doc, st), colour_tag(self.doc, st, flat=True)
-        ext = ".png" if self.cmb_fmt.currentText() == "PNG" else ".tif"
-        names = (f"{os.path.basename(stem)}_{tp}.psd / {ext}" if tp == tf else
-                 f"{os.path.basename(stem)}_{tp}.psd / _{tf}{ext}")
+        from .pipeline import exr_tag
+        ext, want_exr = self._formats()
+        base = os.path.basename(stem)
+        parts = []
+        if self.act_psd.isEnabled():
+            parts.append(f"{base}_{tp}.psd")
+        if ext:
+            parts.append(f"_{tf}{ext}" if parts else f"{base}_{tf}{ext}")
+        if want_exr:
+            parts.append(f"_{exr_tag(st)}.exr" if parts else f"{base}_{exr_tag(st)}.exr")
+        names = " / ".join(parts)
         self.lbl_next.setText(f"Next: {names}\nin {os.path.dirname(stem)}")
 
     def export_boards(self):
@@ -1408,10 +1543,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if not boards:
             QtWidgets.QMessageBox.information(self, "PSD Prep", "Tick at least one artboard.")
             return
-        want_psd = self.chk_board_psd.isChecked()
-        ext = (".png" if self.cmb_fmt.currentText() == "PNG" else ".tif") \
-            if self.chk_board_flat.isChecked() else None
-        if not want_psd and not ext:
+        want_psd = self.chk_board_psd.isChecked() and self.chk_board_psd.isEnabled()
+        ext, want_exr = self._formats() if self.chk_board_flat.isChecked() else (None, False)
+        if not want_psd and not ext and not want_exr:
             QtWidgets.QMessageBox.information(self, "PSD Prep", "Tick PSD and/or Flattened.")
             return
         self._remember_save_options()
@@ -1430,7 +1564,8 @@ class MainWindow(QtWidgets.QMainWindow):
         s.source_path = self.path
         s.artboard_transparent = self.chk_board_transp.isChecked()
         self._run(export_artboards, self.doc, s, boards, stem, want_psd, ext, on_done=self._exported,
-                  tag=colour_tag(self.doc, s), tag_flat=colour_tag(self.doc, s, flat=True))
+                  tag=colour_tag(self.doc, s), tag_flat=colour_tag(self.doc, s, flat=True),
+                  exr=want_exr)
 
     # -- threading ------------------------------------------------------------
     def _run(self, fn, *args, on_done=None, **kwargs):
@@ -1543,7 +1678,7 @@ def main(argv=None):
     w = MainWindow()
     w.show()
     for a in argv[1:]:
-        if a.lower().endswith((".psd", ".psb", ".ai", ".pdf")) and os.path.isfile(a):
+        if a.lower().endswith(naming.OPEN_EXTS) and os.path.isfile(a):
             w.open(a)
             break
     return app.exec() if hasattr(app, "exec") else app.exec_()

@@ -98,6 +98,29 @@ def _vector(tmp):
     return "Illustrator/PDF render with alpha, 2 artboards exported"
 
 
+def _raw(tmp):
+    from .pipeline import Settings, process
+    from . import rawimg
+    dng = os.path.join(tmp, "plate.dng")
+    rawimg.make_test_dng(dng)
+    doc = rawimg.load_raw(dng, rawimg.RawSettings())
+    grey = doc.hdr[20:28, 8:24].reshape(-1, 3).mean(0)
+    assert np.ptp(grey) / grey.mean() < 0.05 and 0.12 < grey.mean() < 0.26, grey
+    process(doc, Settings(convert=False, out_exr=os.path.join(tmp, "plate.exr"),
+                          out_flat=os.path.join(tmp, "plate.png")), log=lambda *a: None)
+    assert os.path.getsize(os.path.join(tmp, "plate.exr")) > 0
+    note = f"Bayer DNG grey {grey.mean():.3f}, EXR+PNG written"
+    hdr = os.path.join(tmp, "hdr.dng")
+    rawimg.make_test_hdr_dng(hdr)
+    try:
+        h = rawimg.load_raw(hdr, rawimg.RawSettings()).hdr
+        note += f"; float DNG ratio {h[24, 56].mean() / max(h[24, 8].mean(), 1e-9):.1f}/16"
+    except rawimg.RawError as e:
+        note += f"; float DNG unsupported ({str(e)[:60]})"
+    import rawpy
+    return note + f"; LibRaw {'.'.join(map(str, rawpy.libraw_version))}"
+
+
 def _gui(tmp):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from .fixtures import make_doc
@@ -248,6 +271,25 @@ def _gui(tmp):
                            "gui_logo_cleanup_v1_02_Artboard_2_RGB.png"], made_ai
     except ImportError:
         pass
+    # camera raw through the window: develop, export EXR + PNG
+    try:
+        import rawpy  # noqa: F401
+        from . import rawimg
+        dng = os.path.join(tmp, "gui_plate.dng")
+        rawimg.make_test_dng(dng)
+        w._open_raw(dng, {"white_balance": "as_shot", "exposure": 0.5,
+                          "highlights": "clip", "demosaic": "quality"})
+        wait()
+        assert w.doc.source_kind == "raw" and w.doc.hdr is not None
+        assert not w.act_psd.isEnabled() and w.act_rerender.isVisible()
+        w.cmb_fmt.setCurrentText("EXR + PNG")
+        w.export(psd=False, flat=True)
+        wait()
+        made_raw = sorted(f for f in os.listdir(tmp) if f.startswith("gui_plate_cleanup"))
+        assert made_raw == ["gui_plate_cleanup_v1_ACEScg.exr", "gui_plate_cleanup_v1_RGB.png"] or \
+            made_raw == ["gui_plate_cleanup_v1_ACEScg.exr", "gui_plate_cleanup_v1_sRGB.png"], made_raw
+    except ImportError:
+        pass
     w.close()
     app.processEvents()
     return f"window ok; auto-named v1/v2; {len(made)} artboard files"
@@ -261,6 +303,11 @@ def run(log_path=None) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         r.step("PSD read/write", lambda: _roundtrip(tmp))
         r.step("Edit + convert + export", lambda: _pipeline(tmp))
+        try:
+            import rawpy  # noqa: F401
+            r.step("Camera raw / DNG", lambda: _raw(tmp))
+        except ImportError:
+            r.skip("Camera raw / DNG", "rawpy not installed")
         try:
             import pypdfium2  # noqa: F401
             r.step("Illustrator / PDF", lambda: _vector(tmp))

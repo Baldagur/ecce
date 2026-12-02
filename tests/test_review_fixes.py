@@ -563,6 +563,134 @@ def test_pasted_paths():
         assert naming.clean_pasted_path("$PSDPREP_T/my file é.psd") == p
 
 
+def _read_exr(path):
+    """{channel: array} via the official OpenEXR library when installed (CI),
+    else a small decoder of our own (ZIP scanline only)."""
+    try:
+        import OpenEXR
+        if hasattr(OpenEXR, "File"):
+            with OpenEXR.File(path, separate_channels=True) as f:
+                ch = f.channels()
+                return {k: np.asarray(v.pixels, np.float32) for k, v in ch.items()}, "OpenEXR"
+        import Imath
+        f = OpenEXR.InputFile(path)
+        dw = f.header()["dataWindow"]
+        w, h = dw.max.x - dw.min.x + 1, dw.max.y - dw.min.y + 1
+        out = {}
+        for k in f.header()["channels"]:
+            out[k] = np.frombuffer(f.channel(k, Imath.PixelType(Imath.PixelType.FLOAT)), np.float32).reshape(h, w)
+        return out, "OpenEXR"
+    except ImportError:
+        pass
+    data = open(path, "rb").read()
+    assert struct.unpack("<ii", data[:8]) == (20000630, 2)
+    p, attrs = 8, {}
+    while data[p] != 0:
+        e = data.index(b"\0", p); name = data[p:e].decode(); p = e + 1
+        e = data.index(b"\0", p); typ = data[p:e].decode(); p = e + 1
+        n = struct.unpack("<i", data[p:p + 4])[0]; p += 4
+        attrs[name] = (typ, data[p:p + n]); p += n
+    p += 1
+    raw = attrs["channels"][1]
+    names, types, q = [], [], 0
+    while raw[q] != 0:
+        e = raw.index(b"\0", q); names.append(raw[q:e].decode()); q = e + 1
+        types.append(struct.unpack("<i", raw[q:q + 4])[0]); q += 16
+    x0, y0, x1, y1 = struct.unpack("<iiii", attrs["dataWindow"][1])
+    w, h = x1 - x0 + 1, y1 - y0 + 1
+    nchunks = (h + 15) // 16
+    offs = struct.unpack("<%dQ" % nchunks, data[p:p + 8 * nchunks])
+    planes = {n: np.zeros((h, w), np.float32) for n in names}
+    for o in offs:
+        y, size = struct.unpack("<ii", data[o:o + 8])
+        blk = data[o + 8:o + 8 + size]
+        rows = min(16, h - y)
+        bpp = [2 if t == 1 else 4 for t in types]
+        expect = rows * w * sum(bpp)
+        if size < expect:
+            t = np.frombuffer(zlib.decompress(blk), np.uint8).astype(np.int32)
+            t = (np.cumsum(t - 128 * (np.arange(t.size) > 0)) % 256).astype(np.uint8)
+            half = (t.size + 1) // 2
+            out = np.empty(t.size, np.uint8)
+            out[0::2], out[1::2] = t[:half], t[half:]
+            blk = out.tobytes()
+        pos = 0
+        for r in range(rows):
+            for n, t_, b in zip(names, types, bpp):
+                arr = np.frombuffer(blk[pos:pos + w * b], "<f2" if t_ == 1 else "<f4")
+                planes[n][y + r] = arr
+                pos += w * b
+    return planes, "own decoder"
+
+
+def test_exr_writer():
+    from psdprep.imgio import write_exr
+    rng = np.random.default_rng(0)
+    rgb = (rng.random((37, 53, 3)) * 8 - 1).astype(np.float32)       # negatives and > 1
+    a = rng.random((37, 53)).astype(np.float32)
+    with tempfile.TemporaryDirectory() as tmp:
+        for half in (True, False):
+            p = os.path.join(tmp, "t.exr")
+            write_exr(p, rgb, a, half=half, space="acescg")
+            ch, how = _read_exr(p)
+            assert sorted(ch) == ["A", "B", "G", "R"], ch.keys()
+            tol = 0.01 if half else 1e-6
+            for i, k in enumerate("RGB"):
+                assert np.abs(ch[k] - rgb[..., i] * a).max() < tol, (k, half, how)
+            assert np.abs(ch["A"] - a).max() < tol
+        write_exr(p, np.full((40, 30, 3), 2.5, np.float32))                  # flat, no alpha
+        ch, how = _read_exr(p)
+        assert sorted(ch) == ["B", "G", "R"] and np.allclose(ch["R"], 2.5)
+    print(f"  (EXR checked with {how})")
+
+
+def test_exr_from_psd_is_linear():
+    from psdprep.pipeline import Settings, process
+    d = rgb_doc()
+    d.layers = [solid("grey", (128, 128, 128))]
+    with tempfile.TemporaryDirectory() as tmp:
+        p = os.path.join(tmp, "g.exr")
+        process(d, Settings(convert=False, out_exr=p, exr_space="lin709"), log=lambda *x: None)
+        ch, _ = _read_exr(p)
+        assert abs(float(ch["G"][0, 0]) - ((128 / 255 + 0.055) / 1.055) ** 2.4) < 0.002   # 0.2158
+
+
+def test_camera_raw():
+    try:
+        import rawpy  # noqa: F401
+    except ImportError:
+        print("  (skipped raw tests: rawpy not installed)")
+        return
+    from psdprep import rawimg
+    from psdprep.pipeline import Settings, process
+    with tempfile.TemporaryDirectory() as tmp:
+        dng = os.path.join(tmp, "t.dng")
+        rawimg.make_test_dng(dng)
+        doc = rawimg.load_raw(dng, rawimg.RawSettings())
+        lin = doc.hdr
+        grey = lin[20:28, 8:24].reshape(-1, 3).mean(0)
+        red = lin[20:28, 40:56].reshape(-1, 3).mean(0)
+        assert np.ptp(grey) / grey.mean() < 0.05, grey                       # neutral
+        assert 0.12 < grey.mean() < 0.26, grey                               # ~18% grey
+        assert red[0] > 4 * red[1] and red[0] > 4 * red[2], red
+        up = rawimg.load_raw(dng, rawimg.RawSettings(exposure=1.0)).hdr
+        assert abs(up[20:28, 8:24].mean() / lin[20:28, 8:24].mean() - 2) < 0.05
+        out = os.path.join(tmp, "o.exr")
+        png = os.path.join(tmp, "o.png")
+        process(doc, Settings(convert=False, out_exr=out, out_flat=png, exr_space="acescg"),
+                log=lambda *x: None)
+        ch, _ = _read_exr(out)
+        assert "A" not in ch and abs(float(ch["G"][24, 16]) - grey.mean()) < 0.03
+        hdr = os.path.join(tmp, "h.dng")
+        rawimg.make_test_hdr_dng(hdr)
+        try:
+            h = rawimg.load_raw(hdr, rawimg.RawSettings()).hdr
+            lo, hi = h[24, 8].mean(), h[24, 56].mean()
+            print(f"  float/HDR DNG: ratio {hi / max(lo, 1e-9):.2f} (source 16.0), max {h.max():.3f}")
+        except rawimg.RawError as e:
+            print(f"  float/HDR DNG not readable by this LibRaw: {e}")
+
+
 if __name__ == "__main__":
     n = 0
     for k, f in list(globals().items()):

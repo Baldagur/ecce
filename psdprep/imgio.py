@@ -144,3 +144,87 @@ def write_tiff(path: str, pixels: np.ndarray, icc: Optional[bytes] = None,
         f.write(extra)
         for s in strips:
             f.write(s)
+
+
+# ---------------------------------------------------------------------------
+# OpenEXR (scanline, single part) — numpy + zlib only
+# ---------------------------------------------------------------------------
+# chromaticities (red, green, blue, white) x,y
+CHROMATICITIES = {
+    "lin709": (0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290),
+    "acescg": (0.713, 0.293, 0.165, 0.830, 0.128, 0.044, 0.32168, 0.33767),
+}
+
+
+def _exr_attr(name: str, typ: str, data: bytes) -> bytes:
+    return name.encode() + b"\0" + typ.encode() + b"\0" + struct.pack("<i", len(data)) + data
+
+
+def _exr_zip(block: bytes) -> bytes:
+    """OpenEXR ZIP: split even/odd bytes, delta-predict, deflate."""
+    a = np.frombuffer(block, np.uint8)
+    t = np.concatenate([a[0::2], a[1::2]])
+    d = t.astype(np.int16)
+    d[1:] = (t[1:].astype(np.int16) - t[:-1].astype(np.int16) + 128 + 256) % 256
+    return zlib.compress(d.astype(np.uint8).tobytes(), 6)
+
+
+def write_exr(path: str, rgb: np.ndarray, alpha: Optional[np.ndarray] = None,
+              half: bool = True, space: Optional[str] = None):
+    """Write linear float RGB(A) as OpenEXR.
+
+    rgb: (H, W, 3) float, linear light (values above 1.0 are kept).
+    alpha: optional (H, W); RGB is premultiplied by it, as EXR expects.
+    half: 16-bit half floats (default) or 32-bit floats.
+    space: key of CHROMATICITIES to tag the primaries (Nuke/OCIO read it).
+    ZIP compression in blocks of 16 scanlines."""
+    h, w = rgb.shape[:2]
+    rgb = np.asarray(rgb, np.float32)
+    chans = {"R": rgb[..., 0], "G": rgb[..., 1], "B": rgb[..., 2]}
+    if alpha is not None:
+        a = np.asarray(alpha, np.float32)
+        chans = {k: v * a for k, v in chans.items()}
+        chans["A"] = a
+    names = sorted(chans)                       # EXR stores channels alphabetically
+    ptype, dt = (1, np.dtype("<f2")) if half else (2, np.dtype("<f4"))
+    planes = [np.ascontiguousarray(np.nan_to_num(chans[n], nan=0.0, posinf=65504.0 if half else 3e38,
+                                                 neginf=-65504.0 if half else -3e38).astype(dt))
+              for n in names]
+
+    chlist = b"".join(n.encode() + b"\0" + struct.pack("<iBxxxii", ptype, 0, 1, 1) for n in names) + b"\0"
+    box = struct.pack("<iiii", 0, 0, w - 1, h - 1)
+    hdr = b"".join([
+        _exr_attr("channels", "chlist", chlist),
+        _exr_attr("compression", "compression", bytes([3])),          # ZIP, 16 lines
+        _exr_attr("dataWindow", "box2i", box),
+        _exr_attr("displayWindow", "box2i", box),
+        _exr_attr("lineOrder", "lineOrder", bytes([0])),
+        _exr_attr("pixelAspectRatio", "float", struct.pack("<f", 1.0)),
+        _exr_attr("screenWindowCenter", "v2f", struct.pack("<ff", 0.0, 0.0)),
+        _exr_attr("screenWindowWidth", "float", struct.pack("<f", 1.0)),
+    ])
+    if space in CHROMATICITIES:
+        hdr += _exr_attr("chromaticities", "chromaticities", struct.pack("<8f", *CHROMATICITIES[space]))
+    hdr += b"\0"
+
+    lines = 16
+    chunks = []
+    for y in range(0, h, lines):
+        n = min(lines, h - y)
+        # per scanline: each channel's samples in turn
+        raw = np.concatenate([np.stack([p[y:y + n] for p in planes], 1).reshape(n, -1)], 0).tobytes()
+        comp = _exr_zip(raw)
+        data = comp if len(comp) < len(raw) else raw
+        chunks.append(struct.pack("<ii", y, len(data)) + data)
+
+    head = struct.pack("<ii", 20000630, 2) + hdr
+    table_size = 8 * len(chunks)
+    offsets, pos = [], len(head) + table_size
+    for c in chunks:
+        offsets.append(pos)
+        pos += len(c)
+    with open(path, "wb") as f:
+        f.write(head)
+        f.write(struct.pack("<%dQ" % len(offsets), *offsets))
+        for c in chunks:
+            f.write(c)

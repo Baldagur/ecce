@@ -35,6 +35,9 @@ class Settings:
     artboard_transparent: bool = False                # ignore the artboard's background colour
     target: str = "srgb"                              # colorspaces.TARGETS key
     nuke_psd: bool = False                            # bake layers for Nuke's Breakout Layers
+    out_exr: Optional[str] = None                     # linear OpenEXR
+    exr_space: str = "acescg"                         # rawimg.EXR_SPACES key
+    exr_half: bool = True                             # 16-bit half (else 32-bit float)
     overwrite: bool = False                           # allow replacing existing outputs (never the original)
 
 
@@ -101,9 +104,9 @@ def use_saved_composite(doc: PSD, s: Settings) -> bool:
 
 def process(doc: PSD, s: Settings, log: Callable = print, progress: Callable = None) -> dict:
     result = {"warnings": []}
-    guard(s.source_path, [s.out_psd, s.out_flat])
+    guard(s.source_path, [s.out_psd, s.out_flat, s.out_exr])
     if not s.overwrite:
-        for p in (s.out_psd, s.out_flat):
+        for p in (s.out_psd, s.out_flat, s.out_exr):
             if p and os.path.exists(p):
                 raise FileExistsError(f"{p} already exists (not overwritten)")
     work = edited_doc(doc, s)
@@ -185,9 +188,41 @@ def process(doc: PSD, s: Settings, log: Callable = print, progress: Callable = N
         log(f"Wrote {s.out_flat}")
         result["flat"] = s.out_flat
 
+    if s.out_exr:
+        _write_exr(work, s, rgb, alpha, needs_convert, result)
+        log(f"Wrote {s.out_exr}")
+        result["exr"] = s.out_exr
+
     for w in result["warnings"]:
         log("Note: " + w)
     return result
+
+
+def exr_tag(s: Settings) -> str:
+    from .rawimg import EXR_SPACES
+    return EXR_SPACES.get(s.exr_space, EXR_SPACES["acescg"])[1]
+
+
+def _write_exr(work: PSD, s: Settings, rgb, alpha, converted: bool, result: dict):
+    """Scene-linear EXR: a raw's own linear data, or the display image decoded
+    back to linear light; in ACEScg or linear Rec.709 primaries."""
+    from .colorspaces import TARGETS
+    from .imgio import write_exr
+    from .rawimg import to_exr_space
+    if work.hdr is not None:
+        lin = work.hdr
+        a = None
+    else:
+        enc = s.target if converted else "srgb"
+        if not converted and work.mode == MODE_RGB and work.icc_profile:
+            tag = colour_tag(work, s)
+            if tag not in ("sRGB", "Rec709", "Rec709-OETF", "RGB"):
+                result["warnings"].append(f"EXR assumes sRGB/Rec.709 primaries but the file is {tag}: "
+                                          "choose Convert to sRGB for exact colour")
+            enc = {"Rec709": "rec709", "Rec709-OETF": "rec709_oetf"}.get(tag, "srgb")
+        lin = TARGETS[enc].decode(rgb).astype(np.float32)
+        a = alpha if (s.flat_alpha and alpha.min() < 1.0) else None
+    write_exr(s.out_exr, to_exr_space(lin, s.exr_space), a, half=s.exr_half, space=s.exr_space)
 
 
 def _add_background_layer(doc: PSD, rgb: tuple):
@@ -213,7 +248,8 @@ def _add_background_layer(doc: PSD, rgb: tuple):
 
 def export_artboards(doc: PSD, base: Settings, boards: list, stem: str, want_psd: bool,
                      flat_ext: Optional[str], log: Callable = print, progress: Callable = None,
-                     tag: Optional[str] = None, tag_flat: Optional[str] = None) -> dict:
+                     tag: Optional[str] = None, tag_flat: Optional[str] = None,
+                     exr: bool = False) -> dict:
     """Export each artboard on its own, numbered in the given order:
     <stem>_01_<name>.psd / .png ..."""
     import copy
@@ -227,12 +263,13 @@ def export_artboards(doc: PSD, base: Settings, boards: list, stem: str, want_psd
         tf = tag_flat if tag_flat is not None else tag
         s.out_psd = st + (f"_{tag}" if tag else "") + ".psd" if want_psd else None
         s.out_flat = st + (f"_{tf}" if tf else "") + flat_ext if flat_ext else None
-        for p in (s.out_psd, s.out_flat):
+        s.out_exr = st + f"_{exr_tag(base)}.exr" if exr else None
+        for p in (s.out_psd, s.out_flat, s.out_exr):
             if p and os.path.exists(p):
                 raise FileExistsError(f"{p} already exists")
         log(f"[{n}/{len(boards)}] {board.name}")
         process(doc, s, log=log)
-        written += [p for p in (s.out_psd, s.out_flat) if p]
+        written += [p for p in (s.out_psd, s.out_flat, s.out_exr) if p]
         if progress:
             progress(n, len(boards))
     return {"written": written, "warnings": [], "composite_source": "artboards"}
