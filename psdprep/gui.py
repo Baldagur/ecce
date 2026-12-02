@@ -1626,6 +1626,19 @@ class MainWindow(QtWidgets.QMainWindow):
 
 
 LOG_PATH = os.path.join(os.path.expanduser("~"), ".psdprep.log")
+RESOURCES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources")
+
+
+def app_icon():
+    icon = QtGui.QIcon()
+    for size in (16, 32, 48, 64, 128, 256):
+        p = os.path.join(RESOURCES, f"icon_{size}.png")
+        if os.path.isfile(p):
+            icon.addFile(p, QtCore.QSize(size, size))
+    big = os.path.join(RESOURCES, "icon.png")
+    if os.path.isfile(big):
+        icon.addFile(big, QtCore.QSize(512, 512))
+    return icon
 
 
 def _install_crash_handlers():
@@ -1665,6 +1678,9 @@ def main(argv=None):
     auto_register()
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(argv)
     app.setApplicationName("PSD Prep")
+    app.setWindowIcon(app_icon())
+    if hasattr(app, "setDesktopFileName"):
+        app.setDesktopFileName("psdprep")          # matches the .desktop entry (taskbar icon)
     app.setStyle("Fusion")
     pal = QtGui.QPalette()
     for role, col in (("Window", (45, 45, 48)), ("WindowText", (220, 220, 220)),

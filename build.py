@@ -52,6 +52,7 @@ args = [
     "--collect-all", "pypdfium2_raw",
     "--collect-all", "rawpy",
     "--hidden-import", "psdprep.rawimg",
+    "--add-data", f"{ROOT / 'psdprep' / 'resources'}{SEP}psdprep/resources",
     "--hidden-import", "psdprep._build_stamp",
     "--hidden-import", "PIL.ImageCms",
     *sum((["--exclude-module", m] for m in (

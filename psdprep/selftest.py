@@ -131,6 +131,8 @@ def _gui(tmp):
     src = os.path.join(tmp, "gui_in.psd")
     write_psd(make_doc(8), src)
     app = gui.QtWidgets.QApplication.instance() or gui.QtWidgets.QApplication([])
+    app.setWindowIcon(gui.app_icon())
+    assert not app.windowIcon().isNull(), "app icon missing from the bundle"
     w = gui.MainWindow()
     w.show()
     import time

@@ -20,14 +20,37 @@ def entry_text(exe: str) -> str:
     return ("[Desktop Entry]\nType=Application\nVersion=1.0\nName=PSD Prep\n"
             "Comment=Remove layers, crop and convert PSD files\n"
             f"Exec={_quote(exe)} %f\nPath={folder}\n"
-            "Icon=image-x-generic\nTerminal=false\nCategories=Graphics;\n"
+            "Icon=psdprep\nTerminal=false\nCategories=Graphics;\nStartupWMClass=psdprep\n"
             "MimeType=image/vnd.adobe.photoshop;image/x-photoshop;application/x-photoshop;\n")
+
+
+def install_icons() -> list:
+    """Copy the app icon into ~/.local/share/icons/hicolor so 'Icon=psdprep'
+    resolves (and keeps working if the app folder moves)."""
+    import shutil
+    res = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources")
+    base = os.path.join(os.path.expanduser("~"), ".local", "share", "icons", "hicolor")
+    out = []
+    for size in (16, 32, 48, 64, 128, 256):
+        src = os.path.join(res, f"icon_{size}.png")
+        if not os.path.isfile(src):
+            continue
+        dst_dir = os.path.join(base, f"{size}x{size}", "apps")
+        try:
+            os.makedirs(dst_dir, exist_ok=True)
+            dst = os.path.join(dst_dir, "psdprep.png")
+            shutil.copyfile(src, dst)
+            out.append(dst)
+        except OSError:
+            pass
+    return out
 
 
 def install(exe: str = None, desktop_copy: bool = True, quiet: bool = False) -> list:
     """Write ~/.local/share/applications/psdprep.desktop (Activities menu) and,
     optionally, a trusted copy on ~/Desktop. Returns written paths."""
     exe = os.path.abspath(exe or sys.executable)
+    install_icons()
     text = entry_text(exe)
     written = []
     apps = os.path.join(os.path.expanduser("~"), ".local", "share", "applications")
