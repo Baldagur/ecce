@@ -290,6 +290,34 @@ def _gui(tmp):
         made_raw = sorted(f for f in os.listdir(tmp) if f.startswith("gui_plate_cleanup"))
         assert made_raw == ["gui_plate_cleanup_v1_ACEScg.exr", "gui_plate_cleanup_v1_RGB.png"] or \
             made_raw == ["gui_plate_cleanup_v1_ACEScg.exr", "gui_plate_cleanup_v1_sRGB.png"], made_raw
+        # a DNG with recommendations: opens with them, then everything is editable
+        xmp = ('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+               '<rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+0.50" '
+               'crs:WhiteBalance="Custom" crs:Temperature="5600" crs:Tint="+10"/></rdf:RDF></x:xmpmeta>')
+        rec = os.path.join(tmp, "gui_rec.dng")
+        rawimg.make_test_dng(rec, baseline_ev=0.35, default_crop=(4, 2, 56, 44), xmp=xmp)
+        w._open_raw(rec)
+        wait()
+        assert w.grp_dev.isVisibleTo(w)
+        assert abs(w.spn_ev.value() - 0.85) < 1e-6, w.spn_ev.value()
+        assert w.cmb_wb.currentData() == "custom" and w.spn_temp.value() == 5600
+        assert w.view.crop == (4, 2, 56, 44), w.view.crop
+        assert "File recommends" in w.lbl_rec.text()
+        before = int(w.doc.layers[0].channels[1][24, 10])
+        w.spn_ev.setValue(1.85)
+        w._ev_timer.stop()
+        w._raw_reexpose()
+        wait()
+        assert w.doc.raw_settings["exposure"] == 1.85 and int(w.doc.layers[0].channels[1][24, 10]) > before
+        w.cmb_wb.setCurrentIndex(w.cmb_wb.findData("as_shot"))
+        w._dev_timer.stop()
+        w._raw_redevelop()
+        wait()
+        assert w.doc.raw_settings["white_balance"] == "as_shot"
+        assert w.doc.raw_settings["exposure"] == 1.85 and w.view.crop == (4, 2, 56, 44)
+        w._raw_reset()
+        wait()
+        assert w.doc.raw_settings["white_balance"] == "custom" and abs(w.spn_ev.value() - 0.85) < 1e-6
     except ImportError:
         pass
     w.close()

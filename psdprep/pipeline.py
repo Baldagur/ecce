@@ -210,7 +210,8 @@ def _write_exr(work: PSD, s: Settings, rgb, alpha, converted: bool, result: dict
     from .imgio import write_exr
     from .rawimg import to_exr_space
     if work.hdr is not None:
-        lin = work.hdr
+        ev = float((work.raw_settings or {}).get("exposure", 0.0))
+        lin = work.hdr * np.float32(2.0 ** ev)
         a = None
     else:
         enc = s.target if converted else "srgb"

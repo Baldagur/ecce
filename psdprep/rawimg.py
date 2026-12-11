@@ -19,7 +19,8 @@ RAW_EXTS = (".dng", ".nef", ".nrw", ".cr2", ".cr3", ".crw", ".arw", ".srf", ".sr
             ".orf", ".rw2", ".pef", ".srw", ".x3f", ".3fr", ".fff", ".iiq", ".erf", ".kdc",
             ".dcr", ".mef", ".mos", ".mrw", ".rwl", ".raw", ".gpr")
 
-WHITE_BALANCE = {"as_shot": "As shot", "auto": "Auto", "daylight": "Daylight"}
+WHITE_BALANCE = {"as_shot": "As shot", "auto": "Auto", "daylight": "Daylight",
+                 "custom": "Custom (Kelvin / tint)"}
 HIGHLIGHTS = {"clip": "Clip (safe)", "blend": "Blend (soft)", "reconstruct": "Reconstruct"}
 DEMOSAIC = {"fast": "Fast (bilinear)", "quality": "High quality (AHD)", "best": "Best (DHT)"}
 
@@ -43,12 +44,16 @@ def is_raw(path: str) -> bool:
 @dataclass
 class RawSettings:
     white_balance: str = "as_shot"
-    exposure: float = 0.0          # stops, applied in linear light
+    exposure: float = 0.0          # stops, applied in linear light (not baked into doc.hdr)
     highlights: str = "clip"
     demosaic: str = "quality"
+    temperature: float = 5500.0    # for white_balance == "custom"
+    tint: float = 0.0
 
     def describe(self) -> str:
-        return (f"WB {WHITE_BALANCE[self.white_balance]}, exposure {self.exposure:+.1f} EV, "
+        wb = (f"{self.temperature:.0f} K / tint {self.tint:+.0f}" if self.white_balance == "custom"
+              else WHITE_BALANCE[self.white_balance])
+        return (f"WB {wb}, exposure {self.exposure:+.2f} EV, "
                 f"highlights {HIGHLIGHTS[self.highlights].split(' ')[0].lower()}, "
                 f"{DEMOSAIC[self.demosaic].split(' (')[0].lower()} demosaic")
 
@@ -79,7 +84,18 @@ def decode(path: str, st: RawSettings, log: Callable = None) -> tuple:
                   gamma=(1, 1), no_auto_bright=True, bright=1.0 / headroom, highlight_mode=hl,
                   use_camera_wb=st.white_balance == "as_shot",
                   use_auto_wb=st.white_balance == "auto")
-        if st.white_balance == "daylight":
+        M = _xyz_to_cam(raw)
+        if st.white_balance == "custom" and M is not None:
+            from .dngmeta import temp_tint_to_xy, xy_to_xyz
+            neutral = M @ np.array(xy_to_xyz(*temp_tint_to_xy(st.temperature, st.tint)))
+            if (neutral > 0).all():
+                mul = 1.0 / neutral
+                mul = mul / mul[1]
+                kw["user_wb"] = [float(mul[0]), 1.0, float(mul[2]), 1.0]
+                kw["use_camera_wb"] = False
+            else:
+                kw["use_camera_wb"] = True
+        elif st.white_balance == "daylight":
             dwb = [float(v) for v in raw.daylight_whitebalance]
             if all(v > 0 for v in dwb[:3]):
                 kw["user_wb"] = dwb[:3] + [dwb[3] if dwb[3] > 0 else dwb[1]]
@@ -99,13 +115,42 @@ def decode(path: str, st: RawSettings, log: Callable = None) -> tuple:
                 "colors": getattr(raw, "color_desc", b"").decode("ascii", "ignore") or "?",
                 "raw_type": str(getattr(raw, "raw_type", "")).split(".")[-1],
                 "as_shot_wb": [round(float(v), 3) for v in raw.camera_whitebalance][:3]}
+        sizes = getattr(raw, "sizes", None)
+        info["flip"] = int(getattr(sizes, "flip", 0) or 0)
+        info["unrotated"] = (int(getattr(sizes, "width", 0) or 0), int(getattr(sizes, "height", 0) or 0))
+        tt = _wb_to_temp_tint(M, [float(v) for v in raw.camera_whitebalance][:3])
+        if tt:
+            info["as_shot_temp"], info["as_shot_tint"] = tt
         try:
             import rawpy as _r
             info["libraw"] = ".".join(str(v) for v in _r.libraw_version)
         except Exception:
             pass
-    lin = img.astype(np.float32) * (headroom / 65535.0) * (2.0 ** st.exposure)
+    lin = img.astype(np.float32) * (headroom / 65535.0)      # exposure is applied later
     return lin, info
+
+
+def _xyz_to_cam(raw) -> Optional[np.ndarray]:
+    """LibRaw's camera-from-XYZ matrix (3x3), or None."""
+    try:
+        m = np.asarray(raw.rgb_xyz_matrix, np.float64)[:3, :3]
+        return m if np.abs(m).sum() > 0 and np.linalg.matrix_rank(m) == 3 else None
+    except Exception:
+        return None
+
+
+def _wb_to_temp_tint(M, mul) -> Optional[tuple]:
+    """White-balance multipliers -> (Kelvin, tint) through the camera matrix."""
+    if M is None or len(mul) < 3 or min(mul[:3]) <= 0:
+        return None
+    from .dngmeta import xy_to_temp_tint
+    neutral = 1.0 / np.asarray(mul[:3], np.float64)
+    xyz = np.linalg.solve(M, neutral)
+    if xyz.sum() <= 0:
+        return None
+    x, y = xyz[0] / xyz.sum(), xyz[1] / xyz.sum()
+    t, tint = xy_to_temp_tint(x, y)
+    return round(t), round(tint, 1)
 
 
 def display_from_linear(lin: np.ndarray) -> np.ndarray:
@@ -124,20 +169,101 @@ def to_exr_space(lin: np.ndarray, space: str) -> np.ndarray:
     return lin.astype(np.float32)
 
 
-def load_raw(path: str, st: RawSettings, log: Callable = None, progress: Callable = None) -> PSD:
+def rotate_rect(rect, flip: int, w0: int, h0: int):
+    """(x, y, w, h) in the sensor's orientation -> after LibRaw's flip."""
+    x, y, w, h = rect
+    if flip == 3:                       # 180
+        return w0 - x - w, h0 - y - h, w, h
+    if flip == 6:                       # 90 CW
+        return h0 - y - h, x, h, w
+    if flip == 5:                       # 90 CCW
+        return y, w0 - x - w, h, w
+    return x, y, w, h
+
+
+def recommended(meta, prefs: Optional[dict] = None) -> RawSettings:
+    """Settings the file recommends; prefs supply highlights/demosaic."""
+    prefs = prefs or {}
+    st = RawSettings(highlights=prefs.get("highlights", "clip"),
+                     demosaic=prefs.get("demosaic", "quality"))
+    st.exposure = round(meta.recommended_exposure, 2)
+    lr = meta.lightroom
+    if lr.get("WhiteBalance") not in (None, "As Shot") and "Temperature" in lr:
+        st.white_balance = "custom"
+        st.temperature = float(lr["Temperature"])
+        st.tint = float(lr.get("Tint", 0.0))
+    return st
+
+
+def default_crop_for(meta, info: dict, out_w: int, out_h: int) -> Optional[tuple]:
+    """The file's default crop (DNG DefaultCrop, then Lightroom's crop when it
+    isn't rotated), in output pixels. None if nothing to crop."""
+    w0, h0 = info.get("unrotated", (0, 0))
+    flip = info.get("flip", 0)
+    if not w0 or not h0:
+        w0, h0 = (out_h, out_w) if flip in (5, 6) else (out_w, out_h)
+    rect = None
+    if meta.default_crop:
+        x, y, w, h = meta.default_crop
+        if not (round(w) == w0 and round(h) == h0):            # LibRaw hasn't cropped already
+            rect = rotate_rect((x, y, w, h), flip, w0, h0)
+    base = rect or (0, 0, out_w, out_h)
+    lr = meta.lightroom
+    if str(lr.get("HasCrop", "")).lower() == "true" and abs(float(lr.get("CropAngle", 0) or 0)) < 0.01:
+        try:
+            bx, by, bw, bh = base
+            l, t = float(lr["CropLeft"]), float(lr["CropTop"])
+            r, b = float(lr["CropRight"]), float(lr["CropBottom"])
+            rect = (bx + l * bw, by + t * bh, (r - l) * bw, (b - t) * bh)
+        except (KeyError, ValueError, TypeError):
+            pass
+    if rect is None:
+        return None
+    x, y, w, h = (int(round(v)) for v in rect)
+    x, y = max(0, x), max(0, y)
+    w, h = min(w, out_w - x), min(h, out_h - y)
+    if w < 1 or h < 1 or (x, y, w, h) == (0, 0, out_w, out_h):
+        return None
+    return x, y, w, h
+
+
+def display_layer(doc: PSD) -> None:
+    """(Re)build the display layer from doc.hdr at the current exposure."""
+    ev = float(doc.raw_settings.get("exposure", 0.0))
+    disp = display_from_linear(doc.hdr * np.float32(2.0 ** ev))
+    L = doc.layers[0]
+    L.channels = {c: np.ascontiguousarray(disp[..., c]) for c in range(3)}
+
+
+def set_exposure(doc: PSD, ev: float, log=None, progress=None) -> PSD:
+    doc.raw_settings["exposure"] = float(ev)
+    display_layer(doc)
+    return doc
+
+
+def load_raw(path: str, st: Optional[RawSettings] = None, log: Callable = None,
+             progress: Callable = None, prefs: Optional[dict] = None) -> PSD:
+    """st None: use what the file recommends."""
+    from . import dngmeta
+    meta = dngmeta.read(path)
+    if st is None:
+        st = recommended(meta, prefs)
     lin, info = decode(path, st, log)
     h, w = lin.shape[:2]
-    disp = display_from_linear(lin)
     doc = PSD(width=w, height=h, depth=16, mode=MODE_RGB, num_channels=3)
     from .colorspaces import icc_bytes
     doc.set_resource(1039, icc_bytes("srgb"))         # the display layer is sRGB
     name = os.path.splitext(os.path.basename(path))[0]
-    doc.layers = [Layer(name=name, top=0, left=0, bottom=h, right=w,
-                        channels={c: np.ascontiguousarray(disp[..., c]) for c in range(3)})]
+    doc.layers = [Layer(name=name, top=0, left=0, bottom=h, right=w)]
     doc.source_kind = "raw"
     doc.hdr = lin
     doc.raw_settings = asdict(st)
+    info["meta"] = meta
+    info["recommended"] = asdict(recommended(meta, {"highlights": st.highlights,
+                                                    "demosaic": st.demosaic}))
+    info["default_crop"] = default_crop_for(meta, info, w, h)
     doc.raw_info = info
+    display_layer(doc)
     return doc
 
 
@@ -152,7 +278,7 @@ _XYZ_TO_SRGB = np.array([[3.2404542, -1.5371385, -0.4985314],
 def _tiff(entries: dict, image: bytes, path: str):
     """Little-endian single-IFD TIFF/DNG writer. entries: tag -> (type, values)."""
     import struct
-    fmt = {1: "B", 2: "s", 3: "H", 4: "I", 5: "II", 10: "ii", 11: "f"}
+    fmt = {1: "B", 2: "s", 3: "H", 4: "I", 5: "II", 7: "B", 10: "ii", 11: "f"}
     items = []
     for tag in sorted(entries):
         typ, vals = entries[tag]
@@ -215,8 +341,12 @@ def test_patches(w=64, h=48) -> np.ndarray:
     return img
 
 
-def make_test_dng(path: str, w: int = 64, h: int = 48):
-    """Bayer (RGGB) 16-bit DNG of test_patches(); camera space = linear sRGB."""
+def make_test_dng(path: str, w: int = 64, h: int = 48, baseline_ev: float = None,
+                  default_crop: tuple = None, orientation: int = 1, xmp: str = None,
+                  as_shot_neutral: tuple = None, opcodes3: bytes = None):
+    """Bayer (RGGB) 16-bit DNG of test_patches(); camera space = linear sRGB.
+    Optional DNG metadata: BaselineExposure, DefaultCrop (x, y, w, h),
+    Orientation, XMP packet, AsShotNeutral, OpcodeList3."""
     img = test_patches(w, h)
     cfa = np.empty((h, w), np.float32)
     cfa[0::2, 0::2] = img[0::2, 0::2, 0]
@@ -228,6 +358,20 @@ def make_test_dng(path: str, w: int = 64, h: int = 48):
     tags.update({258: (3, [16]), 262: (3, [32803]), 273: (4, [0]), 279: (4, [data.nbytes]),
                  33421: (3, [2, 2]), 33422: (1, [0, 1, 1, 2]),
                  50714: (4, [0]), 50717: (4, [65535])})
+    if baseline_ev is not None:
+        tags[50730] = (10, [(int(round(baseline_ev * 1000)), 1000)])
+    if default_crop:
+        x, y, cw, ch = default_crop
+        tags[50719] = (4, [int(x), int(y)])
+        tags[50720] = (4, [int(cw), int(ch)])
+    if orientation != 1:
+        tags[274] = (3, [orientation])
+    if xmp:
+        tags[700] = (1, list(xmp.encode()))
+    if as_shot_neutral:
+        tags[50728] = (5, [(int(round(v * 10000)), 10000) for v in as_shot_neutral])
+    if opcodes3:
+        tags[51022] = (7, list(opcodes3))
     _tiff(tags, data.tobytes(), path)
 
 

@@ -77,59 +77,15 @@ def _load_vector(path, dpi, long_side, log=None, progress=None):
     return load_vector(path, dpi, long_side, progress)
 
 
-def _load_raw(path, settings_dict, log=None, progress=None):
+def _load_raw(path, settings_dict, prefs=None, log=None, progress=None):
     from .rawimg import RawSettings, load_raw
-    return load_raw(path, RawSettings(**settings_dict), log)
+    st = RawSettings(**settings_dict) if settings_dict else None
+    return load_raw(path, st, log, prefs=prefs)
 
 
-class RawDialog(QtWidgets.QDialog):
-    """Asked when opening a camera raw / DNG."""
-
-    def __init__(self, parent, path, settings):
-        super().__init__(parent)
-        from . import rawimg
-        self.setWindowTitle("Develop camera raw")
-        v = QtWidgets.QVBoxLayout(self)
-        v.addWidget(QtWidgets.QLabel(f"<b>{os.path.basename(path)}</b>"))
-        f = QtWidgets.QFormLayout()
-        self.cmb = {}
-        for key, label, options, default in (
-                ("white_balance", "White balance", rawimg.WHITE_BALANCE, "as_shot"),
-                ("highlights", "Highlights", rawimg.HIGHLIGHTS, "clip"),
-                ("demosaic", "Demosaic", rawimg.DEMOSAIC, "quality")):
-            c = QtWidgets.QComboBox()
-            for k, name in options.items():
-                c.addItem(name, k)
-            c.setCurrentIndex(max(0, c.findData(settings.value(f"raw_{key}", default))))
-            f.addRow(label, c)
-            self.cmb[key] = c
-        self.spn_ev = QtWidgets.QDoubleSpinBox()
-        self.spn_ev.setRange(-8.0, 8.0)
-        self.spn_ev.setSingleStep(0.1)
-        self.spn_ev.setDecimals(1)
-        self.spn_ev.setSuffix(" EV")
-        self.spn_ev.setValue(float(settings.value("raw_exposure", 0.0)))
-        f.insertRow(1, "Exposure", self.spn_ev)
-        v.addLayout(f)
-        tip = QtWidgets.QLabel("Exposure is applied in linear light, so EXR keeps everything above "
-                               "white. 'Reconstruct' rebuilds clipped highlights; 'Clip' is safest.")
-        tip.setWordWrap(True)
-        tip.setStyleSheet("color: #999;")
-        v.addWidget(tip)
-        bb = QtWidgets.QDialogButtonBox(E(QtWidgets.QDialogButtonBox, "StandardButton", "Ok")
-                                        | E(QtWidgets.QDialogButtonBox, "StandardButton", "Cancel"))
-        bb.accepted.connect(self.accept)
-        bb.rejected.connect(self.reject)
-        v.addWidget(bb)
-
-    def values(self) -> dict:
-        d = {k: c.currentData() for k, c in self.cmb.items()}
-        d["exposure"] = round(self.spn_ev.value(), 2)
-        return d
-
-    def remember(self, settings):
-        for k, val in self.values().items():
-            settings.setValue(f"raw_{k}", val)
+def _set_raw_exposure(doc, ev, log=None, progress=None):
+    from .rawimg import set_exposure
+    return set_exposure(doc, ev)
 
 
 class ResolutionDialog(QtWidgets.QDialog):
@@ -534,6 +490,73 @@ class MainWindow(QtWidgets.QMainWindow):
         rv.addWidget(g)
 
         # colour
+        # --- camera raw develop (shown for raw files) ----------------------
+        from . import rawimg as _ri
+        self.grp_dev = QtWidgets.QGroupBox("Develop (camera raw)")
+        f = QtWidgets.QFormLayout(self.grp_dev)
+        self.lbl_rec = QtWidgets.QLabel("")
+        self.lbl_rec.setWordWrap(True)
+        self.lbl_rec.setStyleSheet("color: #bbb;")
+        self.lbl_rec.setTextInteractionFlags(E(Qt, "TextInteractionFlag", "TextSelectableByMouse"))
+        f.addRow(self.lbl_rec)
+        self.cmb_wb = QtWidgets.QComboBox()
+        for k, name in _ri.WHITE_BALANCE.items():
+            self.cmb_wb.addItem(name, k)
+        f.addRow("White balance", self.cmb_wb)
+        trow = QtWidgets.QHBoxLayout()
+        self.spn_temp = QtWidgets.QSpinBox()
+        self.spn_temp.setRange(2000, 50000)
+        self.spn_temp.setSingleStep(50)
+        self.spn_temp.setSuffix(" K")
+        self.spn_tint = QtWidgets.QSpinBox()
+        self.spn_tint.setRange(-150, 150)
+        self.spn_tint.setPrefix("tint ")
+        trow.addWidget(self.spn_temp)
+        trow.addWidget(self.spn_tint)
+        f.addRow("", trow)
+        self.spn_ev = QtWidgets.QDoubleSpinBox()
+        self.spn_ev.setRange(-8.0, 8.0)
+        self.spn_ev.setSingleStep(0.1)
+        self.spn_ev.setDecimals(2)
+        self.spn_ev.setSuffix(" EV")
+        self.spn_ev.setToolTip("Applied in linear light: instant, and the EXR keeps everything above white")
+        f.addRow("Exposure", self.spn_ev)
+        self.cmb_hl = QtWidgets.QComboBox()
+        for k, name in _ri.HIGHLIGHTS.items():
+            self.cmb_hl.addItem(name, k)
+        f.addRow("Highlights", self.cmb_hl)
+        self.cmb_dm = QtWidgets.QComboBox()
+        for k, name in _ri.DEMOSAIC.items():
+            self.cmb_dm.addItem(name, k)
+        f.addRow("Demosaic", self.cmb_dm)
+        brow = QtWidgets.QHBoxLayout()
+        self.btn_rec = QtWidgets.QPushButton("Reset to file's settings")
+        self.btn_rec.setToolTip("Exposure, white balance and crop as the file recommends")
+        self.btn_rec.clicked.connect(self._raw_reset)
+        self.btn_dcrop = QtWidgets.QPushButton("Default crop")
+        self.btn_dcrop.setToolTip("The crop stored in the file (DNG default crop / Lightroom crop)")
+        self.btn_dcrop.clicked.connect(self._raw_default_crop)
+        brow.addWidget(self.btn_rec)
+        brow.addWidget(self.btn_dcrop)
+        f.addRow(brow)
+        self.grp_dev.setVisible(False)
+        rv.addWidget(self.grp_dev)
+        self._dev_timer = QtCore.QTimer(self)
+        self._dev_timer.setSingleShot(True)
+        self._dev_timer.setInterval(450)
+        self._dev_timer.timeout.connect(self._raw_redevelop)
+        self._ev_timer = QtCore.QTimer(self)
+        self._ev_timer.setSingleShot(True)
+        self._ev_timer.setInterval(200)
+        self._ev_timer.timeout.connect(self._raw_reexpose)
+        self._dev_building = False
+        self.cmb_wb.currentIndexChanged.connect(self._raw_wb_changed)
+        for w_ in (self.spn_temp, self.spn_tint):
+            w_.valueChanged.connect(self._raw_changed)
+        for w_ in (self.cmb_hl, self.cmb_dm):
+            w_.currentIndexChanged.connect(self._raw_changed)
+        self.spn_ev.valueChanged.connect(lambda *_: None if self._dev_building else self._ev_timer.start())
+
         g = QtWidgets.QGroupBox("Colour")
         f = QtWidgets.QFormLayout(g)
         self.cmb_target = QtWidgets.QComboBox()
@@ -818,12 +841,7 @@ class MainWindow(QtWidgets.QMainWindow):
         from .vector import is_vector, page_infos, VectorError
         from .rawimg import is_raw
         if is_raw(path):
-            dlg = RawDialog(self, path, self.settings)
-            ok = dlg.exec() if hasattr(dlg, "exec") else dlg.exec_()
-            if not ok:
-                return
-            dlg.remember(self.settings)
-            self._open_raw(path, dlg.values())
+            self._open_raw(path)
             return
         if is_vector(path):
             try:
@@ -846,14 +864,154 @@ class MainWindow(QtWidgets.QMainWindow):
         self.log(f"Rendering {path} at {how}")
         self._run(_load_vector, path, dpi, long_side, on_done=lambda doc: self._loaded(path, doc))
 
-    def _open_raw(self, path, values: dict):
-        from .rawimg import RawSettings
-        self.log(f"Developing {path} ({RawSettings(**values).describe()})")
-        self._run(_load_raw, path, values, on_done=lambda doc: self._loaded(path, doc))
+    def _raw_prefs(self):
+        return {"highlights": self.settings.value("raw_highlights", "clip"),
+                "demosaic": self.settings.value("raw_demosaic", "quality")}
+
+    def _open_raw(self, path, values: dict = None):
+        """values None: develop with what the file recommends."""
+        self.log(f"Developing {path} " + ("with the file's recommended settings" if values is None
+                                          else "with your settings"))
+        self._run(_load_raw, path, values, self._raw_prefs(),
+                  on_done=lambda doc: self._loaded(path, doc))
 
     def _rerender(self):
-        if self.path and self.doc is not None and self.doc.source_kind in ("vector", "raw"):
+        if self.path and self.doc is not None and self.doc.source_kind == "vector":
             self.open(self.path)
+        elif self.doc is not None and self.doc.source_kind == "raw":
+            self.grp_dev.setFocus()
+            self.statusBar().showMessage("Change the develop settings in the Develop panel", 4000)
+
+    # -- camera raw develop -------------------------------------------------------
+    def _raw_values(self) -> dict:
+        return {"white_balance": self.cmb_wb.currentData(), "exposure": self.spn_ev.value(),
+                "highlights": self.cmb_hl.currentData(), "demosaic": self.cmb_dm.currentData(),
+                "temperature": float(self.spn_temp.value()), "tint": float(self.spn_tint.value())}
+
+    def _fill_develop(self, doc):
+        """Controls show the settings the image was developed with."""
+        st, info = doc.raw_settings, doc.raw_info
+        self._dev_building = True
+        self.cmb_wb.setCurrentIndex(max(0, self.cmb_wb.findData(st["white_balance"])))
+        temp = st.get("temperature") if st["white_balance"] == "custom" else info.get("as_shot_temp")
+        tint = st.get("tint") if st["white_balance"] == "custom" else info.get("as_shot_tint")
+        self.spn_temp.setValue(int(round(temp or 5500)))
+        self.spn_tint.setValue(int(round(tint or 0)))
+        self.spn_temp.setEnabled(st["white_balance"] == "custom")
+        self.spn_tint.setEnabled(st["white_balance"] == "custom")
+        self.spn_ev.setValue(float(st["exposure"]))
+        self.cmb_hl.setCurrentIndex(max(0, self.cmb_hl.findData(st["highlights"])))
+        self.cmb_dm.setCurrentIndex(max(0, self.cmb_dm.findData(st["demosaic"])))
+        self._dev_building = False
+        self.btn_dcrop.setEnabled(bool(info.get("default_crop")))
+        self.lbl_rec.setText(self._recommended_text(doc))
+
+    @staticmethod
+    def _recommended_text(doc) -> str:
+        meta, info, rec = doc.raw_info.get("meta"), doc.raw_info, doc.raw_info.get("recommended", {})
+        lines = []
+        if meta is not None:
+            parts = []
+            if meta.baseline_exposure or meta.baseline_exposure_offset:
+                parts.append(f"baseline {meta.baseline_exposure + meta.baseline_exposure_offset:+.2f}")
+            if "Exposure2012" in meta.lightroom:
+                parts.append(f"Lightroom {meta.lightroom['Exposure2012']:+.2f}")
+            lines.append(f"<b>File recommends</b>: exposure {rec.get('exposure', 0):+.2f} EV"
+                         + (f" ({', '.join(parts)})" if parts else ""))
+            if rec.get("white_balance") == "custom":
+                lines.append(f"WB {rec['temperature']:.0f} K / tint {rec['tint']:+.0f} (Lightroom)")
+            elif info.get("as_shot_temp"):
+                lines.append(f"WB as shot ≈ {info['as_shot_temp']} K / tint {info['as_shot_tint']:+.0f}")
+            if info.get("default_crop"):
+                x, y, w, h = info["default_crop"]
+                lines.append(f"crop {w} × {h} at {x}, {y}")
+            cam = " ".join(v for v in (meta.make, meta.model) if v)
+            ex = " · ".join(f"{v}" for v in meta.exif.values())
+            if cam or ex:
+                lines.append(" · ".join(v for v in (cam, ex) if v))
+            if meta.opcodes:
+                lines.append("<span style='color:#e0a030'>In the file but not applied: "
+                             + ", ".join(dict.fromkeys(meta.opcodes)) + "</span>")
+            if meta.lightroom and str(meta.lightroom.get("HasCrop", "")).lower() == "true" \
+                    and abs(float(meta.lightroom.get("CropAngle", 0) or 0)) >= 0.01:
+                lines.append("<span style='color:#e0a030'>Lightroom crop is rotated: not applied</span>")
+        return "<br>".join(lines)
+
+    def _raw_wb_changed(self, *_):
+        custom = self.cmb_wb.currentData() == "custom"
+        self.spn_temp.setEnabled(custom)
+        self.spn_tint.setEnabled(custom)
+        self._raw_changed()
+
+    def _raw_changed(self, *_):
+        if self._dev_building or not self.doc or self.doc.source_kind != "raw":
+            return
+        self.settings.setValue("raw_highlights", self.cmb_hl.currentData())
+        self.settings.setValue("raw_demosaic", self.cmb_dm.currentData())
+        self._dev_timer.start()
+
+    def _raw_redevelop(self):
+        if not self.doc or self.doc.source_kind != "raw":
+            return
+        if self.thread is not None:            # busy: try again shortly
+            self._dev_timer.start()
+            return
+        crop = self.view.crop
+        path = self.path
+        self.log("Developing again: " + __import__("psdprep.rawimg", fromlist=["x"]).RawSettings(
+            **self._raw_values()).describe())
+        self._run(_load_raw, path, self._raw_values(), self._raw_prefs(),
+                  on_done=lambda doc: self._redeveloped(doc, crop))
+
+    def _redeveloped(self, doc, crop):
+        """New develop of the same file: keep crop, layers and outputs as they are."""
+        self.doc = doc
+        self.rgb_cache = {}
+        self._conv_key = None
+        self._probe_hidden_key = None
+        self.de_map = None
+        self._fill_tree()
+        self._update_info()
+        self.view.set_crop(crop)
+        self._sync_spins()
+        self.refresh_preview()
+
+    def _raw_reexpose(self):
+        if not self.doc or self.doc.source_kind != "raw":
+            return
+        if self.thread is not None:
+            self._ev_timer.start()
+            return
+        ev = self.spn_ev.value()
+
+        def done(doc):
+            self.rgb_cache = {}
+            self.de_map = None
+            self._update_info()
+            self.refresh_preview()
+        self._run(_set_raw_exposure, self.doc, ev, on_done=done)
+
+    def _raw_reset(self):
+        if not self.doc or self.doc.source_kind != "raw":
+            return
+        rec = dict(self.doc.raw_info.get("recommended", {}))
+        rec["highlights"], rec["demosaic"] = self.cmb_hl.currentData(), self.cmb_dm.currentData()
+        self._dev_building = True
+        self.cmb_wb.setCurrentIndex(max(0, self.cmb_wb.findData(rec.get("white_balance", "as_shot"))))
+        self.spn_ev.setValue(float(rec.get("exposure", 0.0)))
+        if rec.get("white_balance") == "custom":
+            self.spn_temp.setValue(int(rec["temperature"]))
+            self.spn_tint.setValue(int(rec["tint"]))
+        self._dev_building = False
+        self._raw_wb_changed()
+        self._raw_default_crop()
+        self._dev_timer.stop()
+        self._raw_redevelop()
+
+    def _raw_default_crop(self):
+        if self.doc is not None and self.doc.raw_info.get("default_crop"):
+            self.view.set_crop(self.doc.raw_info["default_crop"], emit=True)
+            self._sync_spins()
 
     def _loaded(self, path, doc):
         self.doc, self.path = doc, path
@@ -892,6 +1050,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.txt_name.blockSignals(False)
         self.boards = ab_mod.find_artboards(doc)
         self._fill_boards(self.boards)
+        is_raw = doc.source_kind == "raw"
+        self.grp_dev.setVisible(is_raw)
+        if is_raw:
+            self._fill_develop(doc)
+            if doc.raw_info.get("default_crop"):
+                self.view.doc_w, self.view.doc_h = doc.width, doc.height
+                self.view.set_crop(doc.raw_info["default_crop"])
         self.refresh_preview(fit=True)
         self._sync_spins()
         self._update_next_name()

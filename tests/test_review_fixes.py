@@ -691,6 +691,97 @@ def test_camera_raw():
             print(f"  float/HDR DNG not readable by this LibRaw: {e}")
 
 
+_LR_XMP = ('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+           '<rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+0.50" '
+           'crs:WhiteBalance="Custom" crs:Temperature="5600" crs:Tint="+10" crs:HasCrop="True" '
+           'crs:CropTop="0.1" crs:CropLeft="0.25" crs:CropBottom="0.9" crs:CropRight="0.75" crs:CropAngle="0"/>'
+           '</rdf:RDF></x:xmpmeta>')
+
+
+def test_dng_metadata_and_recommendations():
+    from psdprep import dngmeta, rawimg
+    ops = (struct.pack(">I", 2) + struct.pack(">IIII", 1, 0x01030000, 0, 8) + b"\0" * 8
+           + struct.pack(">IIII", 3, 0x01030000, 0, 4) + b"\0" * 4)
+    with tempfile.TemporaryDirectory() as tmp:
+        p = os.path.join(tmp, "m.dng")
+        rawimg.make_test_dng(p, baseline_ev=0.35, default_crop=(4, 2, 56, 44), orientation=6,
+                             xmp=_LR_XMP, as_shot_neutral=(0.5, 1, 0.7), opcodes3=ops)
+        m = dngmeta.read(p)
+    assert m.is_dng and m.orientation == 6 and m.default_crop == (4, 2, 56, 44)
+    assert abs(m.baseline_exposure - 0.35) < 1e-6 and m.as_shot_neutral == (0.5, 1.0, 0.7)
+    assert m.lightroom["Temperature"] == 5600 and m.lightroom["Exposure2012"] == 0.5
+    assert m.opcodes == ["WarpRectilinear (lens distortion)", "FixVignetteRadial"]
+    st = rawimg.recommended(m)
+    assert (st.white_balance, st.temperature, st.tint, st.exposure) == ("custom", 5600, 10, 0.85)
+    # crop: DNG default crop, rotated 90° CW, then Lightroom's normalized crop inside it
+    assert rawimg.default_crop_for(m, {"unrotated": (64, 48), "flip": 6}, 48, 64) == (13, 10, 22, 45)
+    m.lightroom = {}
+    assert rawimg.default_crop_for(m, {"unrotated": (64, 48), "flip": 0}, 64, 48) == (4, 2, 56, 44)
+    assert rawimg.default_crop_for(m, {"unrotated": (64, 48), "flip": 3}, 64, 48) == (4, 2, 56, 44)
+    assert rawimg.default_crop_for(m, {"unrotated": (64, 48), "flip": 5}, 48, 64) == (2, 4, 44, 56)
+    # not a TIFF at all: empty, no crash
+    with tempfile.TemporaryDirectory() as tmp:
+        p = os.path.join(tmp, "x.cr3")
+        open(p, "wb").write(b"\0\0\0\x18ftypcrx " + b"\0" * 64)
+        assert dngmeta.read(p).is_dng is False
+
+
+def test_kelvin_tint_maths():
+    from psdprep.dngmeta import temp_tint_to_xy, xy_to_temp_tint
+    x, y = temp_tint_to_xy(5000, 0)
+    assert abs(x - 0.3451) < 5e-4 and abs(y - 0.3516) < 5e-4          # Planckian 5000 K
+    t, tint = xy_to_temp_tint(0.3127, 0.3290)                         # D65
+    assert abs(t - 6504) < 15 and abs(tint - 10) < 1.5                  # Adobe: 6504 K / +10
+    for T in (2600, 4300, 5600, 7500, 12000):
+        for tn in (-50, 0, 30):
+            T2, t2 = xy_to_temp_tint(*temp_tint_to_xy(T, tn))
+            assert abs(T2 - T) / T < 0.002 and abs(t2 - tn) < 0.2
+
+
+def test_raw_recommended_develop():
+    try:
+        import rawpy  # noqa: F401
+    except ImportError:
+        print("  (skipped raw develop tests: rawpy not installed)")
+        return
+    from psdprep import rawimg
+    with tempfile.TemporaryDirectory() as tmp:
+        p = os.path.join(tmp, "m.dng")
+        rawimg.make_test_dng(p, baseline_ev=0.35, default_crop=(4, 2, 56, 44), orientation=6,
+                             xmp=_LR_XMP)
+        doc = rawimg.load_raw(p)                                    # file's recommendations
+        info = doc.raw_info
+        print(f"  raw: flip {info.get('flip')}, unrotated {info.get('unrotated')}, out "
+              f"{doc.width}x{doc.height}, as shot {info.get('as_shot_temp')}/{info.get('as_shot_tint')}, "
+              f"crop {info.get('default_crop')}")
+        assert (doc.width, doc.height) == (48, 64)                    # rotated by Orientation 6
+        assert abs(doc.raw_settings["exposure"] - 0.85) < 1e-6
+        assert doc.raw_settings["white_balance"] == "custom" and doc.raw_settings["temperature"] == 5600
+        assert info["default_crop"] == (13, 10, 22, 45)
+        top, bottom = doc.hdr[4:20, 8:40].reshape(-1, 3).mean(0), doc.hdr[44:60, 8:40].reshape(-1, 3).mean(0)
+        assert bottom[0] > 3 * bottom[1], bottom                     # sensor-right (red) is now at the bottom
+        assert top.max() / top.min() < 1.35, top                    # grey-ish (5600 K on a D65 camera)
+        # display layer carries the exposure; doc.hdr doesn't
+        ev0 = rawimg.load_raw(p, rawimg.RawSettings(exposure=0.0))
+        ev1 = rawimg.load_raw(p, rawimg.RawSettings(exposure=1.0))
+        assert np.allclose(ev0.hdr, ev1.hdr)
+        assert ev1.layers[0].channels[1][30, 20] > ev0.layers[0].channels[1][30, 20]
+        rawimg.set_exposure(ev0, 1.0)
+        assert np.array_equal(ev0.layers[0].channels[1], ev1.layers[0].channels[1])
+        # as-shot neutral (1,1,1) on a camera = linear sRGB is D65: ~6504 K / +10
+        plain = os.path.join(tmp, "plain.dng")
+        rawimg.make_test_dng(plain)
+        d = rawimg.load_raw(plain, rawimg.RawSettings())
+        assert abs(d.raw_info["as_shot_temp"] - 6504) < 150 and abs(d.raw_info["as_shot_tint"] - 10) < 6
+        # custom WB at D65 keeps grey neutral; 3200 K makes it blue
+        g = rawimg.load_raw(plain, rawimg.RawSettings(white_balance="custom", temperature=6504, tint=10)).hdr
+        grey = g[20:28, 8:24].reshape(-1, 3).mean(0)
+        assert np.ptp(grey) / grey.mean() < 0.04, grey
+        b = rawimg.load_raw(plain, rawimg.RawSettings(white_balance="custom", temperature=3200, tint=0)).hdr
+        bgrey = b[20:28, 8:24].reshape(-1, 3).mean(0)
+        assert bgrey[2] > 1.3 * bgrey[0], bgrey
+
+
 if __name__ == "__main__":
     n = 0
     for k, f in list(globals().items()):

@@ -73,11 +73,16 @@ def main(argv=None):
     ap.add_argument("--long-side", type=int, help="Illustrator/PDF input: longest side in pixels")
     ap.add_argument("--nuke", action="store_true",
                     help="layered PSD baked for Nuke's Breakout Layers (no groups/hidden/clipping/masks)")
-    ap.add_argument("--wb", default="as_shot", choices=["as_shot", "auto", "daylight"],
-                    help="camera raw: white balance")
-    ap.add_argument("--exposure", type=float, default=0.0, help="camera raw: exposure in stops")
+    ap.add_argument("--wb", choices=["as_shot", "auto", "daylight", "custom"],
+                    help="camera raw: white balance (default: what the file recommends)")
+    ap.add_argument("--temp", type=float, help="camera raw: Kelvin for --wb custom")
+    ap.add_argument("--tint", type=float, help="camera raw: tint for --wb custom")
+    ap.add_argument("--exposure", type=float,
+                    help="camera raw: exposure in stops (default: the file's recommended exposure)")
     ap.add_argument("--highlights", default="clip", choices=["clip", "blend", "reconstruct"])
     ap.add_argument("--demosaic", default="quality", choices=["fast", "quality", "best"])
+    ap.add_argument("--no-default-crop", action="store_true",
+                    help="camera raw: ignore the crop stored in the file")
     ap.add_argument("--out-exr", help="linear OpenEXR to write")
     ap.add_argument("--exr-space", default="acescg", choices=["acescg", "lin709"])
     ap.add_argument("--exr-float", action="store_true", help="32-bit float EXR (default half)")
@@ -89,8 +94,19 @@ def main(argv=None):
     from .vector import is_vector, load_vector, VectorError
     from .rawimg import RawError, RawSettings, is_raw, load_raw
     if is_raw(a.psd):
+        from . import dngmeta
+        from .rawimg import recommended
+        st = recommended(dngmeta.read(a.psd), {"highlights": a.highlights, "demosaic": a.demosaic})
+        if a.wb:
+            st.white_balance = a.wb
+        if a.temp is not None:
+            st.temperature, st.white_balance = a.temp, "custom"
+        if a.tint is not None:
+            st.tint = a.tint
+        if a.exposure is not None:
+            st.exposure = a.exposure
         try:
-            doc = load_raw(a.psd, RawSettings(a.wb, a.exposure, a.highlights, a.demosaic))
+            doc = load_raw(a.psd, st)
         except RawError as e:
             ap.error(str(e))
     elif is_vector(a.psd):
@@ -108,6 +124,17 @@ def main(argv=None):
             flags = [L.kind() if not is_artboard(L) else "artboard"] + (["hidden"] if not L.visible else []) + \
                     (["fx"] if L.has_effects() else [])
             print(f"  {'  ' * depth}{L.name}  [{', '.join(flags)}]")
+        if getattr(doc, "source_kind", "") == "raw":
+            info, rec = doc.raw_info, doc.raw_info.get("recommended", {})
+            meta = info.get("meta")
+            print(f"  recommended: exposure {rec.get('exposure', 0):+.2f} EV, WB "
+                  + (f"{rec['temperature']:.0f} K / tint {rec['tint']:+.0f}" if rec.get("white_balance") == "custom"
+                     else f"as shot (≈{info.get('as_shot_temp', '?')} K / tint {info.get('as_shot_tint', '?')})")
+                  + (f", crop {info['default_crop']}" if info.get("default_crop") else ""))
+            if meta is not None and meta.exif:
+                print("  " + " · ".join(f"{k} {v}" for k, v in meta.exif.items()))
+            if meta is not None and meta.opcodes:
+                print("  in the file, not applied: " + ", ".join(dict.fromkeys(meta.opcodes)))
         return 0
 
     remove = set()
@@ -120,6 +147,9 @@ def main(argv=None):
                  use_embedded=not a.ignore_embedded, cmyk_profile=a.profile, intent=a.intent,
                  bpc=not a.no_bpc, flatten_source=a.source, out_psd=a.out_psd,
                  out_flat=a.out_flat, flat_depth=a.depth, flat_alpha=not a.no_alpha)
+    if not a.crop and getattr(doc, "source_kind", "") == "raw" and not a.no_default_crop \
+            and doc.raw_info.get("default_crop"):
+        s.crop = tuple(doc.raw_info["default_crop"])
     if a.crop:
         try:
             x, y, w, h = (int(v) for v in a.crop.split(","))
