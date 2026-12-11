@@ -95,6 +95,16 @@ class DngMeta:
     baseline_sharpness: Optional[float] = None
     profile_name: str = ""
     noise_reduction_applied: Optional[float] = None
+    color_matrices: list = field(default_factory=list)   # [(illuminant, 3x3 XYZ->camera)]
+
+    def xyz_to_cam(self):
+        """ColorMatrix for daylight (D65, else D50/D55, else the first one)."""
+        if not self.color_matrices:
+            return None
+        import numpy as np
+        pref = {21: 0, 23: 1, 20: 2, 22: 3}
+        ill, m = sorted(self.color_matrices, key=lambda t: pref.get(t[0], 9))[0]
+        return np.array(m, dtype=float).reshape(3, 3)
 
     @property
     def recommended_exposure(self) -> float:
@@ -210,6 +220,11 @@ def read(path: str) -> DngMeta:
         if v:
             setattr(meta, attr, float(v[0]))
     meta.profile_name = str(get(50936, "") or "")
+    for mtag, itag in ((50721, 50778), (50722, 50779), (52529, 52531)):
+        m = get(mtag)
+        if m and len(m) >= 9:
+            ill = get(itag)
+            meta.color_matrices.append((int(ill[0]) if ill else 0, tuple(float(v) for v in m[:9])))
 
     # EXIF sub-IFD
     exif_off = ifd0.get(34665)

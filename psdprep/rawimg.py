@@ -66,7 +66,7 @@ def _rawpy():
         raise RawError("Camera raw support needs rawpy (bundled in the app).") from e
 
 
-def decode(path: str, st: RawSettings, log: Callable = None) -> tuple:
+def decode(path: str, st: RawSettings, log: Callable = None, meta=None) -> tuple:
     """-> (linear float32 RGB (H,W,3), Rec.709 primaries, info dict)."""
     rawpy = _rawpy()
     try:
@@ -84,7 +84,9 @@ def decode(path: str, st: RawSettings, log: Callable = None) -> tuple:
                   gamma=(1, 1), no_auto_bright=True, bright=1.0 / headroom, highlight_mode=hl,
                   use_camera_wb=st.white_balance == "as_shot",
                   use_auto_wb=st.white_balance == "auto")
-        M = _xyz_to_cam(raw)
+        M = meta.xyz_to_cam() if (meta is not None and meta.color_matrices) else None
+        if M is None:
+            M = _xyz_to_cam(raw)
         if st.white_balance == "custom" and M is not None:
             from .dngmeta import temp_tint_to_xy, xy_to_xyz
             neutral = M @ np.array(xy_to_xyz(*temp_tint_to_xy(st.temperature, st.tint)))
@@ -150,7 +152,7 @@ def _wb_to_temp_tint(M, mul) -> Optional[tuple]:
         return None
     x, y = xyz[0] / xyz.sum(), xyz[1] / xyz.sum()
     t, tint = xy_to_temp_tint(x, y)
-    return round(t), round(tint, 1)
+    return int(round(t)), round(float(tint), 1)
 
 
 def display_from_linear(lin: np.ndarray) -> np.ndarray:
@@ -248,7 +250,7 @@ def load_raw(path: str, st: Optional[RawSettings] = None, log: Callable = None,
     meta = dngmeta.read(path)
     if st is None:
         st = recommended(meta, prefs)
-    lin, info = decode(path, st, log)
+    lin, info = decode(path, st, log, meta)
     h, w = lin.shape[:2]
     doc = PSD(width=w, height=h, depth=16, mode=MODE_RGB, num_channels=3)
     from .colorspaces import icc_bytes
