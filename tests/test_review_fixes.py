@@ -673,8 +673,11 @@ def test_camera_raw():
         assert np.ptp(grey) / grey.mean() < 0.05, grey                       # neutral
         assert 0.12 < grey.mean() < 0.26, grey                               # ~18% grey
         assert red[0] > 4 * red[1] and red[0] > 4 * red[2], red
-        up = rawimg.load_raw(dng, rawimg.RawSettings(exposure=1.0)).hdr
-        assert abs(up[20:28, 8:24].mean() / lin[20:28, 8:24].mean() - 2) < 0.05
+        up = rawimg.load_raw(dng, rawimg.RawSettings(exposure=1.0))
+        assert np.allclose(up.hdr, lin)                       # exposure is applied on output
+        e1 = os.path.join(tmp, "e1.exr")
+        process(up, Settings(convert=False, out_exr=e1, exr_space="lin709"), log=lambda *x: None)
+        assert abs(float(_read_exr(e1)[0]["G"][24, 16]) / float(lin[24, 16, 1]) - 2) < 0.02
         out = os.path.join(tmp, "o.exr")
         png = os.path.join(tmp, "o.png")
         process(doc, Settings(convert=False, out_exr=out, out_flat=png, exr_space="acescg"),
