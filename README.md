@@ -117,14 +117,24 @@ PSDPrep/PSDPrep file.psd        # GUI with a file open (drag & drop works too)
 ### Camera raw and DNG files
 
 * Opens DNG and most camera raw formats through LibRaw (bundled): `.dng .nef .cr2 .cr3 .arw .raf
-  .orf .rw2 .pef .srw .iiq .3fr…`. A **Develop** window asks for:
-  * **White balance**: As shot / Auto / Daylight;
-  * **Exposure** in stops (−8…+8), applied in linear light;
-  * **Highlights**: Clip (safe) / Blend / Reconstruct. Blend and Reconstruct keep up to 2 stops
-    of rebuilt highlights above white in the EXR;
-  * **Demosaic**: Fast (bilinear) / High quality (AHD) / Best (DHT).
+  .orf .rw2 .pef .srw .iiq .3fr…`.
+* **It opens with what the file recommends** (no dialog):
+  * **exposure** = DNG *BaselineExposure* + *BaselineExposureOffset*, plus the Lightroom
+    exposure if the DNG carries Lightroom edits (XMP);
+  * **white balance** = as shot (shown as Kelvin / tint), or Lightroom's custom WB if set;
+  * **crop** = the DNG default crop, then Lightroom's crop if it isn't rotated;
+  * orientation from the file.
 
-  **Change render settings…** in the toolbar develops it again with new settings.
+  The **Develop** panel lists what the file recommends, along with camera, ISO, shutter,
+  aperture, lens and focal length. It also lists DNG lens corrections stored in the file
+  (WarpRectilinear, vignette, gain map); these are shown but not applied.
+* **Everything is editable after import**, in the Develop panel:
+  * **Exposure** in EV: instant, applied in linear light;
+  * **White balance**: As shot / Auto / Daylight / **Custom Kelvin + tint** (Adobe's DNG maths
+    through the camera's colour matrix, so the numbers match Lightroom's);
+  * **Highlights** (Clip / Blend / Reconstruct) and **Demosaic** (Fast / AHD / DHT): the file
+    is developed again automatically;
+  * **Reset to file's settings** and **Default crop** buttons.
 * The raw is decoded **scene-linear**: camera colour matrix → linear Rec.709 primaries, nothing
   clipped. The preview and PNG/TIFF use an sRGB display version (or Rec.709 via *Convert to*).
 * **Format → EXR / EXR + PNG / EXR + TIFF** writes OpenEXR (ZIP-compressed, 16-bit half by
@@ -167,15 +177,17 @@ PSDPrep in.psd --to rec709 --auto flat --folder /jobs/out --name "Client Logo"
                                                # -> /jobs/out/Client_Logo_v1_Rec709.png
 PSDPrep in.psd --check --to rec709             # print the ΔE2000 conversion report
 PSDPrep in.psd --nuke --auto psd               # layered PSD baked for Nuke's Breakout Layers
+PSDPrep plate.dng --list                       # shows what the file recommends
+PSDPrep plate.dng --auto flat --format exr     # develop with the file's own settings
 PSDPrep plate.dng --exposure 0.5 --highlights reconstruct --auto flat --format exr+png
                                                # -> plate_cleanup_v1_ACEScg.exr + _sRGB/_RGB.png
-PSDPrep shot.nef --wb daylight --out-exr shot.exr --exr-space lin709 --exr-float
+PSDPrep shot.nef --temp 5600 --tint 8 --out-exr shot.exr --exr-space lin709 --exr-float
 PSDPrep in.psd --auto flat --artboards         # -> in_cleanup_v1_01_<name>_sRGB.png, _02_…
 PSDPrep logo.ai --long-side 4000 --auto flat --artboards   # Illustrator: one PNG per artboard
 PSDPrep logo.ai --dpi 300 --out-flat logo.tif            # all artboards laid out in one image
 ```
 
-## Limits (v0.9)
+## Limits (v0.10)
 
 * Supports 8 and 16-bit Grayscale/RGB/CMYK/Lab PSD and PSB. 32-bit, indexed, duotone and
   bitmap files aren't supported yet.
@@ -240,6 +252,7 @@ psdprep/cli.py       command line / entry point
 psdprep/artboards.py artboard detection / ordering
 psdprep/vector.py    Illustrator/PDF rendering (pypdfium2)
 psdprep/rawimg.py    camera raw / DNG develop (rawpy / LibRaw)
+psdprep/dngmeta.py   DNG/TIFF metadata: recommended settings, EXIF, XMP, Kelvin/tint
 psdprep/colorspaces.py sRGB / Rec.709 targets, ICC profiles, ΔE2000
 psdprep/check.py     conversion check and pixel probe
 psdprep/naming.py    auto names, versions, original-file guard
